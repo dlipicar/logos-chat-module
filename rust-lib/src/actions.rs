@@ -2,13 +2,15 @@
 //! locking: operations that call into libchat take the client lock ([`module`])
 //! for the call; the read methods and the recording of results take the display
 //! lock ([`with_display`]). A mutation takes the client lock then the display
-//! lock — never the reverse — so the two can't deadlock. `lib.rs` invokes these
-//! from the `ChatModule` trait implementation.
+//! lock — never the reverse — so the two can't deadlock.
+//!
+//! All `services.publish(...)` event emissions happen strictly AFTER releasing
+//! any held mutex.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use account_log::{
@@ -25,33 +27,33 @@ use logos_generic_chat::{
 };
 use message_store::Direction;
 
-use crate::delivery::{delivery_outcome, SdkDelivery, SdkPublisher, Subscribes};
+use crate::delivery::{DeliveryClientHandle, SdkDelivery, SdkPublisher, SendOutcomes, Subscribes};
 use crate::display_name::DisplayNameError;
-use crate::{Conversation, GroupMember, Message, Status};
-
-/// The devnet registry: DirectV1 publishes this installation's key package there
-/// and fetches a peer's, and every account's log lives there too. Used unless
-/// [`REGISTRY_URL_ENV`] names another one.
-const DEFAULT_REGISTRY_URL: &str = "https://devnet.chat-kc.logos.co";
-
-/// Environment variable overriding [`DEFAULT_REGISTRY_URL`], read at `init`.
-const REGISTRY_URL_ENV: &str = "LOGOS_CHAT_CONTACT_REGISTRY_URL";
-
-/// Environment variable naming a JSON file whose object is passed to
-/// delivery_module's `createNode` as is, in place of the config built from
-/// `delivery_preset`. Read at `init`.
-const DELIVERY_CONFIG_PATH_ENV: &str = "LOGOS_CHAT_DELIVERY_CONFIG_PATH";
-
-/// How long a held account log confirms a peer's signer before re-fetching,
-/// and so how long a revoked signer can still pass.
-const AUTH_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-
+use crate::generated::chat_module_types::chat as t;
+use crate::inbound::BootstrapCmd;
+use crate::logos_module::{
+    bounded_text_or_empty, bounded_text_truncate, config_contact_registry_url, map_delivery_state,
+    state_dir,
+};
 use crate::module::{
     module, now_ms, short_label, with_display, with_display_mut, Client, DeliveryState,
     DeliveryStateKind, Display, ModuleState, LIBCHAT_PERSISTENCE_ENABLED,
 };
 use crate::names::Names;
 use crate::persistence::{self, display_message, ChatSession, ConversationKind};
+
+/// The devnet registry: DirectV1 publishes this installation's key package there
+/// and fetches a peer's, and every account's log lives there too. Used unless
+/// `LOGOS_CHAT_CONTACT_REGISTRY_URL` or `chat.configuration.contact_registry_url`
+/// names another one.
+const DEFAULT_REGISTRY_URL: &str = "https://devnet.chat-kc.logos.co";
+
+/// Environment variable overriding [`DEFAULT_REGISTRY_URL`] and config, read at `init`.
+const REGISTRY_URL_ENV: &str = "LOGOS_CHAT_CONTACT_REGISTRY_URL";
+
+/// How long a held account log confirms a peer's signer before re-fetching,
+/// and so how long a revoked signer can still pass.
+const AUTH_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Failure modes for the steady-state methods (post-`initialize`).
 #[derive(Debug, thiserror::Error)]
@@ -77,11 +79,12 @@ pub(crate) enum CoreError {
 /// Failure modes for [`initialize`].
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InitError {
-    #[error("host did not assign an instance persistence path; start the host with a session or config dir")]
+    #[error("host did not assign a state directory; start the host with a session or state dir")]
     NoPersistencePath,
     #[error("{0}")]
     Internal(String),
     #[error("{0}")]
+    #[allow(dead_code)]
     Delivery(String),
 }
 
@@ -92,25 +95,14 @@ const PREVIEW_MAX_CHARS: usize = 160;
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
 pub(crate) fn initialize() -> Result<ModuleState, InitError> {
-    // A host that never set a persistence base path still stamps a context, with
-    // the path left empty, so emptiness is the "host not configured" signal.
-    let persistence_path = crate::context()
-        .map(|ctx| ctx.instance_persistence_path)
-        .filter(|path| !path.is_empty())
-        .ok_or(InitError::NoPersistencePath)?;
-    fs::create_dir_all(&persistence_path).map_err(|e| {
-        InitError::Internal(format!("cannot create instance persistence path: {e}"))
-    })?;
+    let persistence_path = state_dir().ok_or(InitError::NoPersistencePath)?;
+    fs::create_dir_all(&persistence_path)
+        .map_err(|e| InitError::Internal(format!("cannot create state directory: {e}")))?;
 
     // Static key derived from the persistence path, for `identity.db` and
-    // `chat.db`. Not secret; satisfies SQLCipher's keying requirement. A
-    // user-provided passphrase is a future enhancement.
+    // `chat.db`. Not secret; satisfies SQLCipher's keying requirement.
     let key = format!("rust-chat-{}", persistence_path.replace('/', "_"));
 
-    // Storage backs libchat's identity and MLS/crypto state. Ephemeral by
-    // default (see `LIBCHAT_PERSISTENCE_ENABLED`): DirectV1 has no reload path yet, so an
-    // in-memory store is honest about conversations not surviving a restart. The
-    // SQLCipher path stays here, behind the switch, for when reload lands.
     let storage = if LIBCHAT_PERSISTENCE_ENABLED {
         let db_path = format!("{persistence_path}/identity.db");
         SqliteStore::new(StorageConfig::Encrypted {
@@ -122,38 +114,21 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
         SqliteStore::in_memory()
     };
 
-    // The transport's inbound channel: the bridge worker feeds `inbound_tx` from
-    // delivery_module's `messageReceived`, the client's worker drains the rx (via
-    // `Transport::inbound`). The subscribe channel carries the subscriptions the core
-    // makes before the node has started to the bridge, which forwards them to
-    // delivery_module once it has. The accepted channel carries the message hash of
-    // each send delivery_module accepted, which the bridge matches against the
-    // outcomes it reports, and the reports channel carries what the client learns of
-    // a send (via `Transport::delivery_reports`). The fetched channel carries what a
-    // fetch found in Store to the bridge, which forwards it to the client.
     let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
     let (subscribe_tx, subscribe_rx) = crossbeam_channel::unbounded();
-    let subscribes = Subscribes::default();
-    let (accepted_tx, accepted_rx) = crossbeam_channel::unbounded();
     let (reports_tx, reports_rx) = crossbeam_channel::unbounded();
-    let (fetched_tx, fetched_rx) = crossbeam_channel::unbounded();
+    let (bootstrap_tx, bootstrap_rx) = crossbeam_channel::unbounded();
 
-    // Do the fallible *local* setup (store open, client build) before touching
-    // delivery_module. The node's lifecycle is irreversible — createNode rejects
-    // duplicates and start is not idempotent (see the TODO in
-    // `start_delivery_bootstrap`) — so a build failure must abort init before any
-    // node exists; otherwise a partial init would strand a started, unowned node
-    // with no workers and no way to stop it. Building the client subscribes the
-    // core's inbound addresses, which queue on `subscribe_rx` until the node starts.
-    //
-    // The account outlives a launch, kept in `chat.db`, but the installation does
-    // not (see `LIBCHAT_PERSISTENCE_ENABLED`): each launch publishes the account's
-    // log endorsing a new installation key, so a peer given only the account
-    // address resolves this installation and opens a DirectV1 conversation. The
-    // same server checks every other participant against their account's log.
+    let delivery_handle = DeliveryClientHandle::default();
+    let subscribes = Subscribes::new(delivery_handle.clone());
+    let outcomes = SendOutcomes::default();
+
     let chat_db = persistence::open(&PathBuf::from(format!("{persistence_path}/chat.db")), &key)
         .map_err(|e| InitError::Internal(format!("open chat.db failed: {e}")))?;
-    let registry_url = registry_url(env_override(REGISTRY_URL_ENV));
+    let registry_url = resolve_registry_url(
+        env_override(REGISTRY_URL_ENV),
+        config_contact_registry_url(),
+    );
     tracing::info!("contact registry: {registry_url}");
     let auth = HttpAuthClient::new(&registry_url);
     let start = start_installation(&chat_db, auth.clone())?;
@@ -163,14 +138,12 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
         SdkPublisher::new(
             subscribe_tx,
             subscribes.clone(),
-            accepted_tx,
+            delivery_handle.clone(),
+            outcomes.clone(),
             reports_tx.clone(),
-            fetched_tx,
         ),
     );
-    // Submit over the registry's HTTP API, which acknowledges each bundle. The
-    // delivery wire it offers instead is fire-and-forget, so a rejected bundle
-    // would surface only as a peer failing to resolve us much later.
+    // Submit over the registry's HTTP API, which acknowledges each bundle.
     let registry = ContactRegistry::new(
         transport.publisher(),
         &registry_url,
@@ -184,14 +157,8 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
         .build()
         .map_err(|e| InitError::Internal(format!("client build failed: {e}")))?;
 
-    // The address a peer needs to open a DirectV1 conversation with us: the
-    // account address. Cached in the display so `get_address` needn't take the
-    // client lock.
     let address = client.addr().to_string();
 
-    // The chat list and its messages outlive the client's in-memory state, so a
-    // conversation from a previous session reads back, kept for its history only
-    // unless the client still holds it.
     let mut state = persistence::load_state(&chat_db)
         .map_err(|e| InitError::Internal(format!("read chat.db failed: {e}")))?;
     let live = client
@@ -207,52 +174,16 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
         }
     }
 
-    // Register listeners before the node starts — `connectionStateChanged` and
-    // `nodeStarted` fire during start and are not re-emitted, so a late
-    // subscribe misses them.
-    // The subscriptions are handed to the bridge worker, which polls them; nothing
-    // arrives until `start_delivery_bootstrap` starts the node.
-    let mut dm = crate::modules().delivery_module;
-    let messages_sub = dm
-        .on_message_received()
-        .map_err(|e| InitError::Delivery(format!("subscribe(messageReceived) failed: {e}")))?;
-    let started_sub = dm
-        .on_node_started()
-        .map_err(|e| InitError::Delivery(format!("subscribe(nodeStarted) failed: {e}")))?;
-    let sends = crate::inbound::SendEvents {
-        accepted: accepted_rx,
-        propagated: dm.on_message_propagated().map_err(|e| {
-            InitError::Delivery(format!("subscribe(messagePropagated) failed: {e}"))
-        })?,
-        failed: dm
-            .on_message_error()
-            .map_err(|e| InitError::Delivery(format!("subscribe(messageError) failed: {e}")))?,
-        reports: reports_tx,
-    };
-    let conn_sub = match dm.on_connection_state_changed() {
-        Ok(sub) => Some(sub),
-        Err(e) => {
-            // Non-fatal: messaging still works; we just won't surface
-            // delivery_state changes pushed by the node.
-            tracing::error!("init: subscribe(connectionStateChanged) failed: {e}");
-            None
-        }
-    };
-
     let stop = Arc::new(AtomicBool::new(false));
-    let receives = crate::inbound::ReceiveEvents {
-        messages: messages_sub,
-        fetched: fetched_rx,
-        inbound_tx,
-    };
     let inbound_thread = crate::inbound::spawn_bridge(
         stop.clone(),
-        receives,
-        started_sub,
-        conn_sub,
+        bootstrap_rx,
+        inbound_tx,
         subscribe_rx,
         subscribes.clone(),
-        sends,
+        delivery_handle.clone(),
+        outcomes,
+        reports_tx,
     );
     let event_thread = crate::inbound::spawn_events(events, subscribes.clone());
     let (name_reads, names_thread) = crate::names::spawn(HttpAuthClient::new(&registry_url));
@@ -270,6 +201,8 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     Ok(ModuleState {
         client,
         account: start.account,
+        delivery_handle,
+        bootstrap_tx,
         inbound_stop: stop,
         inbound_thread: Some(inbound_thread),
         event_thread: Some(event_thread),
@@ -280,24 +213,11 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
 
 /// What a launch runs as.
 struct Start<P> {
-    /// The account kept in `chat.db`.
     account: Account<P>,
-    /// A new installation, which the account's log endorses.
     installation: Installation,
-    /// The name the account's log gives it, empty for none.
     name: String,
 }
 
-/// Run as the account kept in `chat.db`, making and keeping one on the first
-/// launch, with a new installation that its log endorses in place of the
-/// earlier ones.
-///
-/// An installation does not survive a restart. Its key alone could not be
-/// invited back into a group it was in, since the group still counts that key
-/// as a member. So each launch makes a new installation. The earlier ones are
-/// revoked because a new conversation adds every installation the log
-/// endorses, and fails when one has no key package left on the registry.
-/// Neither is needed once an installation survives a restart.
 fn start_installation<P>(chat_db: &rusqlite::Connection, provider: P) -> Result<Start<P>, InitError>
 where
     P: AccountProvider + AccountPublisher + Clone,
@@ -308,8 +228,6 @@ where
         Some(seed) => Ed25519SigningKey::from_seed(&seed),
         None => {
             let signing_key = Ed25519SigningKey::generate();
-            // Kept before anything is published under it, so no published
-            // account is lost to a failed write.
             persistence::save_account_seed(chat_db, &signing_key.seed())
                 .map_err(|e| InitError::Internal(format!("keep account in chat.db failed: {e}")))?;
             signing_key
@@ -345,12 +263,8 @@ where
     })
 }
 
-/// The indices of the entries in `log` that endorse its chat signers, which is
-/// what a revoke names.
 fn chat_signer_entries(log: &AccountLog) -> Result<Vec<u32>, AccountLogError> {
     let signers: Vec<[u8; 32]> = log.chat_signers().iter().map(|k| k.to_bytes()).collect();
-    // Matched by key alone: only this module writes this account's log, and its
-    // drafts never leave a key live twice, so each key names one entry.
     Ok(AccountLogDraft::from_log(log)?
         .live_entries()
         .into_iter()
@@ -364,180 +278,53 @@ fn chat_signer_entries(log: &AccountLog) -> Result<Vec<u32>, AccountLogError> {
         .collect())
 }
 
-/// A set, non-empty environment variable's value.
 fn env_override(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// The contact registry to use: `override_url` when given, else the devnet one.
-fn registry_url(override_url: Option<String>) -> String {
-    override_url.unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned())
+/// Resolves the contact registry URL: environment override > config > devnet default.
+fn resolve_registry_url(env_url: Option<String>, config_url: Option<String>) -> String {
+    env_url
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| config_url.filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned())
 }
 
-/// The `createNode` config and a label naming its source, for logs and for
-/// telling this module's own node from an adopted one.
-///
-/// With `config_path`, the file's contents must parse as a JSON object and are
-/// used verbatim; otherwise the config is the layered shape for `preset`.
-///
-/// # Errors
-/// When the file cannot be read, or does not hold a JSON object.
-fn delivery_config(preset: &str, config_path: Option<&str>) -> Result<(String, String), String> {
-    let Some(path) = config_path else {
-        // The layered app-developer shape from delivery_module's docs. Only
-        // wrapper keys may sit at the top level: any bare key (a top-level
-        // logLevel included) reroutes the config to the legacy flat parser,
-        // whose port defaults are fixed values — the layered path defaults
-        // every unpinned listening port to 0 (OS-assigned), which is what keeps
-        // instances sharing a host apart.
-        let config = serde_json::json!({
-            "mode": "Core",
-            "preset": preset,
-            "messagingOverrides": { "logLevel": "ERROR" },
-        });
-        return Ok((config.to_string(), format!("preset {preset}")));
-    };
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("{DELIVERY_CONFIG_PATH_ENV}: cannot read {path}: {e}"))?;
-    let config: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("{DELIVERY_CONFIG_PATH_ENV}: {path} is not valid JSON: {e}"))?;
-    if !config.is_object() {
-        return Err(format!(
-            "{DELIVERY_CONFIG_PATH_ENV}: {path} must hold a JSON object"
-        ));
-    }
-    Ok((config.to_string(), format!("config file {path}")))
-}
-
-/// The config source (see [`delivery_config`]) this process last created
-/// delivery_module's node from. This module never stops the node, so an init
-/// after `shutdown` is refused by the node an earlier init created: this
-/// module's own, not an adopted one.
-static OWN_NODE_SOURCE: Mutex<Option<String>> = Mutex::new(None);
-
-fn own_node_source() -> MutexGuard<'static, Option<String>> {
-    OWN_NODE_SOURCE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Bootstrap delivery_module's node and report readiness, asynchronously.
-///
-/// Called by `lib.rs` *after* the module state is installed and the module lock
-/// is released, so the async completion callbacks acquire a free lock and never
-/// re-enter it. createNode → start are chained (start rejects until the node
-/// exists), with a getNodeInfo between them when createNode is refused, and
-/// every step runs off the dispatch (Qt event-loop) thread, so bootstrap, which
-/// can take tens of seconds, never blocks it.
-///
-/// Readiness (`online`) is reported on delivery's `nodeStarted`, not on `start`'s
-/// answer, which comes seconds before the node can send; the bridge worker
-/// then forwards the core's queued inbound-address subscriptions to delivery_module
-/// (see `inbound::forward_subscriptions`). We do NOT use delivery's earlier
-/// `connectionStateChanged=Connected`, which fires mid-bootstrap ~tens of seconds
-/// before the transport can service a call (gating the UI on it lets actions run
-/// into the IPC timeout). The bridge worker keeps consuming connectionStateChanged
-/// for reconnect/offline handling once we're started.
-///
-/// TODO: delivery_module's lifecycle should be owned by the host, not the
-/// consumer. createNode rejects duplicates and start is not idempotent, so the
-/// first consumer to bootstrap configures the node for every consumer after it;
-/// this module then joins that node and reports it as adopted. Drop these calls
-/// once the host bootstraps delivery_module and exposes it ready-to-use.
+/// Trigger asynchronous connection and bootstrap against `delivery_module` on
+/// the bridge worker thread.
 pub(crate) fn start_delivery_bootstrap(preset: &str) {
-    let config_path = env_override(DELIVERY_CONFIG_PATH_ENV);
-    let (config_json, source) = match delivery_config(preset, config_path.as_deref()) {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::error!("init: {e}");
-            set_delivery_error(e);
-            return;
-        }
-    };
-    tracing::info!("init: creating the delivery node from {source}");
-
-    crate::modules()
-        .delivery_module
-        .create_node_async(&config_json, move |res| match delivery_outcome(res) {
-            Ok(_) => {
-                *own_node_source() = Some(source);
-                start_node();
-            }
-            Err(reason) => join_existing_node(source, reason),
-        });
+    tracing::info!("init: connecting to logosd-managed delivery_module (preset={preset})");
+    if let Err(e) = with_state(|ms| {
+        let _ = ms.bootstrap_tx.send(BootstrapCmd::Connect);
+    }) {
+        tracing::error!("start_delivery_bootstrap: {e}");
+    }
 }
 
-/// After a refused createNode: start the node that already exists, adopted
-/// unless this process created it from `source`, or fail with createNode's
-/// `reason` when there is none. delivery_module refuses a second createNode
-/// before it reads the config, and answers getNodeInfo only while a node
-/// exists, so an answer means the refusal was for that node.
-fn join_existing_node(source: String, reason: String) {
-    crate::modules()
-        .delivery_module
-        .get_node_info_async("Version", move |res| match delivery_outcome(res) {
-            Ok(_) => {
-                let adopted = own_node_source().as_deref() != Some(source.as_str());
-                if adopted {
-                    tracing::warn!(
-                        "delivery_module already has a node this module did not create \
-                         from {source}; joining it with the settings it was created with"
-                    );
-                }
-                with_display_mut(|d| d.delivery_state.adopted = adopted);
-                start_node();
-            }
-            Err(_) => set_delivery_error(format!("delivery_module.createNode failed: {reason}")),
-        });
-}
-
-/// Bootstrap step 2 of 2: start the node. Its outcome arrives as `nodeStarted`
-/// (see `record_node_started`).
-fn start_node() {
-    // Before the dispatch: on a running node `nodeStarted` can arrive before
-    // `start`'s own answer.
-    with_display_mut(|d| d.delivery_state.starting = true);
-    crate::modules().delivery_module.start_async(|res| {
-        if let Err(e) = delivery_outcome(res) {
-            with_display_mut(|d| {
-                d.delivery_state.starting = false;
-                set_delivery_state(
-                    d,
-                    DeliveryStateKind::Error,
-                    &format!("delivery_module.start failed: {e}"),
-                );
-            });
-        }
-    });
-}
-
-/// Record an async-bootstrap failure in delivery_state, which is what logs it.
-fn set_delivery_error(detail: String) {
-    with_display_mut(|d| set_delivery_state(d, DeliveryStateKind::Error, &detail));
-}
-
-/// Whether to run the bootstrap again: true once for a bootstrap that failed
-/// before the node started, which moves delivery_state back to initialising.
+/// Whether to retry delivery bootstrap: true once for a bootstrap that failed
+/// before the node started, moving `delivery_state` back to `Initialising`.
 pub(crate) fn claim_delivery_retry() -> bool {
-    with_display_mut(|d| {
+    let (claimed, event) = with_display_mut(|d| {
         if d.delivery_state.state != DeliveryStateKind::Error || d.delivery_state.started {
-            return false;
+            return (false, None);
         }
-        set_delivery_state(d, DeliveryStateKind::Initialising, "");
-        true
-    })
+        let ev = set_delivery_state_locked(d, DeliveryStateKind::Initialising, "");
+        (true, ev)
+    });
+    emit_delivery_state_if_changed(event);
+    claimed
 }
 
-/// Consumes `ms`: signals the inbound worker to stop, joins it, and resets the
-/// display, closing `chat.db`, so a re-init starts clean. Called by `lib.rs`
-/// after taking the singleton out of the module lock so the worker doesn't
-/// deadlock on its own next acquire.
+/// Consumes `ms`: signals the bridge worker to stop, clears in-flight delivery
+/// calls, joins the bridge (which unsubscribes and closes its `RouteSet`),
+/// drops the client, joins the event and display-name workers, and resets display.
 pub(crate) fn shutdown(mut ms: ModuleState) {
-    ms.inbound_stop.store(true, Ordering::Relaxed);
+    ms.inbound_stop.store(true, Ordering::SeqCst);
+    let _ = ms.bootstrap_tx.send(BootstrapCmd::Stop);
+    ms.delivery_handle.clear();
     if let Some(handle) = ms.inbound_thread.take() {
-        // Bounded by inbound::POLL_INTERVAL; ~50 ms worst case.
         let _ = handle.join();
     }
-    // Drop the client so its worker stops and its event sender disconnects; the
-    // event consumer then ends its loop and can be joined.
     drop(ms.client);
     ms.subscribes.close();
     if let Some(handle) = ms.event_thread.take() {
@@ -549,13 +336,10 @@ pub(crate) fn shutdown(mut ms: ModuleState) {
     }
 }
 
-/// Run `f` with the libchat client under the module lock, mapping "no client"
-/// (not initialised) and the unreachable poisoned lock to a [`CoreError`].
 fn with_client<R>(f: impl FnOnce(&mut Client) -> R) -> Result<R, CoreError> {
     with_state(|ms| f(&mut ms.client))
 }
 
-/// Run `f` with the module state under the module lock, as [`with_client`].
 fn with_state<R>(f: impl FnOnce(&mut ModuleState) -> R) -> Result<R, CoreError> {
     match module().with_state_mut(f) {
         Ok(Some(r)) => Ok(r),
@@ -564,9 +348,6 @@ fn with_state<R>(f: impl FnOnce(&mut ModuleState) -> R) -> Result<R, CoreError> 
     }
 }
 
-/// Write a chat's row to `chat.db`, so a failed write surfaces to the caller
-/// instead of being reported as success and then vanishing on the next
-/// restart.
 fn persist_chat(d: &Display, chat_id: &str) -> Result<(), CoreError> {
     let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
     let session = d.state.chats.get(chat_id).ok_or(CoreError::NotFound)?;
@@ -574,8 +355,6 @@ fn persist_chat(d: &Display, chat_id: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// `None` for an empty string, the empty-means-unset convention shared with
-/// nicknames and a group's optional name/description.
 fn non_empty(s: &str) -> Option<String> {
     if s.is_empty() {
         None
@@ -584,8 +363,6 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-/// A message of the conversation `convo_id`, recorded in the chat of the same
-/// id: each conversation is its own chat until a rule bundles several.
 fn chat_message(
     convo_id: &str,
     direction: Direction,
@@ -604,9 +381,6 @@ fn chat_message(
     }
 }
 
-/// Record `message` in `chat.db`, with its chat's row when `chat_changed`, and
-/// append it to the chat's list. The list takes it even when the write fails,
-/// as the message was already sent or decrypted. No-op for a chat that is gone.
 fn record_message(
     d: &mut Display,
     message: message_store::Message,
@@ -623,9 +397,6 @@ fn record_message(
     Ok(())
 }
 
-/// Fails unless `convo_id` is a conversation of this session:
-/// [`CoreError::NotFound`] for an unknown one, [`CoreError::HistoryOnly`] for
-/// one kept from a previous session.
 fn check_live(convo_id: &str) -> Result<(), CoreError> {
     match with_display(|d| d.state.chats.get(convo_id).map(|s| s.history_only)) {
         None => Err(CoreError::NotFound),
@@ -634,8 +405,6 @@ fn check_live(convo_id: &str) -> Result<(), CoreError> {
     }
 }
 
-/// The protocol `convo_id` runs. A client error is logged and reads as
-/// unknown.
 fn protocol(convo_id: &str) -> Option<String> {
     match with_client(|client| client.convo_type(convo_id)) {
         Ok(Ok(protocol)) => Some(protocol.to_owned()),
@@ -652,16 +421,10 @@ fn protocol(convo_id: &str) -> Option<String> {
 
 // ── Identity ─────────────────────────────────────────────────────────────────
 
-/// The account's address, which a peer needs to open a DirectV1 conversation
-/// with this account (pass it to their `create_conversation`).
-/// Read from the cached display value, so it returns the empty string before
-/// `init`.
 pub(crate) fn get_address() -> String {
     with_display(|d| d.address.clone())
 }
 
-/// The name the account at `address` presents itself under, as
-/// `get_display_name` reports it.
 pub(crate) fn display_name(address: &str) -> String {
     with_display_mut(|d| {
         if address == d.address {
@@ -672,12 +435,8 @@ pub(crate) fn display_name(address: &str) -> String {
     })
 }
 
-/// Publish `name` as the account's own, and raise `display_name_changed` for
-/// its address. The name it already has publishes nothing.
 pub(crate) fn set_display_name(name: &str) -> Result<(), CoreError> {
     let name = crate::display_name::validate(name)?;
-    // Under the module lock, so two renames publish one after the other and the
-    // name held is the one published last.
     let published = with_state(|ms| -> Result<bool, CoreError> {
         if with_display(|d| d.own_name == name) {
             return Ok(false);
@@ -688,8 +447,6 @@ pub(crate) fn set_display_name(name: &str) -> Result<(), CoreError> {
     })??;
     if published {
         tracing::info!("published a new display name");
-        // The name held, not `name`: a later rename can report before this one,
-        // and the last report must name what is held.
         let (address, held) = with_display(|d| (d.address.clone(), d.own_name.clone()));
         crate::emit_display_name_changed(&address, &held);
     }
@@ -698,13 +455,7 @@ pub(crate) fn set_display_name(name: &str) -> Result<(), CoreError> {
 
 // ── Conversations ────────────────────────────────────────────────────────────
 
-/// Open a DirectV1 conversation with `peer_address` (the peer's installation
-/// address from their `get_address`). This sends an MLS Welcome to the peer; the
-/// first message is sent separately via `send_message` once the peer has joined.
-/// Returns the local conversation id.
 pub(crate) fn create_conversation(peer_address: &str) -> Result<String, CoreError> {
-    // libchat op under the client lock. Publish is async (see SdkDelivery), so
-    // this returns without blocking on the network.
     let chat_id = with_client(|client| client.create_direct_conversation(peer_address))??;
 
     tracing::info!("created direct conversation {chat_id}");
@@ -740,10 +491,6 @@ pub(crate) fn create_conversation(peer_address: &str) -> Result<String, CoreErro
     Ok(chat_id)
 }
 
-/// Create a GroupV3 conversation with this installation as its only member;
-/// peers are invited afterwards via [`add_group_members`]. `name` and `desc` are
-/// the group's shared metadata, carried to every joiner; both may be empty.
-/// Returns the conversation id, which every member observes once joined.
 pub(crate) fn create_group_conversation(name: &str, desc: &str) -> Result<String, CoreError> {
     let chat_id = with_client(|client| {
         client.create_group_conversation(&[], GroupMetadata::new(name, desc))
@@ -783,12 +530,6 @@ pub(crate) fn create_group_conversation(name: &str, desc: &str) -> Result<String
     Ok(chat_id)
 }
 
-/// Invite every installation the accounts at `peer_addresses` endorse into an
-/// existing group conversation, in one commit. This installation commits the
-/// add at once and sends the welcomes when it finalizes that commit, about two
-/// minutes later, so the peers join some time after this returns. Until then a
-/// further add from this installation fails, unless it names only current
-/// members.
 pub(crate) fn add_group_members(convo_id: &str, peer_addresses: &[&str]) -> Result<(), CoreError> {
     check_live(convo_id)?;
 
@@ -797,13 +538,7 @@ pub(crate) fn add_group_members(convo_id: &str, peer_addresses: &[&str]) -> Resu
     Ok(())
 }
 
-/// The roster of the conversation `convo_id`, one [`GroupMember`] per
-/// installation: its committed members, then the invites whose commit has not
-/// landed; a direct conversation reports both participants. This is a plain
-/// list with no error channel, mirroring `get_messages`: an unknown
-/// conversation, or a client error, yields an empty array (the client error is
-/// logged).
-pub(crate) fn list_group_members(convo_id: &str) -> Vec<GroupMember> {
+pub(crate) fn list_group_members(convo_id: &str) -> Vec<t::GroupMember> {
     if check_live(convo_id).is_err() {
         return Vec::new();
     }
@@ -815,9 +550,9 @@ pub(crate) fn list_group_members(convo_id: &str) -> Vec<GroupMember> {
             .into_iter()
             .map(|member| (member, false))
             .chain(invited.into_iter().map(|member| (member, true)))
-            .map(|(member, pending)| GroupMember {
-                address: member.account.to_string(),
-                pending,
+            .filter_map(|(member, pending)| {
+                let address = bounded_text_truncate::<1, 256>(&member.account.to_string())?;
+                Some(t::GroupMember { address, pending })
             })
             .collect(),
         Ok(Err(e)) => {
@@ -831,8 +566,6 @@ pub(crate) fn list_group_members(convo_id: &str) -> Vec<GroupMember> {
     }
 }
 
-/// What `convo_id` reports about itself for debugging, each member entry
-/// naming the account its signer acts for.
 pub(crate) fn get_debug_data(convo_id: &str) -> Result<DebugData, CoreError> {
     check_live(convo_id)?;
     let data = with_client(|client| {
@@ -850,8 +583,6 @@ pub(crate) fn get_debug_data(convo_id: &str) -> Result<DebugData, CoreError> {
     Ok(data)
 }
 
-/// Add `account` to each entry of the debug data's `members` whose `signer`
-/// `accounts` pairs with one.
 fn name_accounts(data: &mut DebugData, accounts: &[(String, String)]) {
     let Some(serde_json::Value::Array(members)) = data.get_mut("members") else {
         return;
@@ -867,32 +598,43 @@ fn name_accounts(data: &mut DebugData, accounts: &[(String, String)]) {
     }
 }
 
-pub(crate) fn list_conversations() -> Vec<Conversation> {
+pub(crate) fn list_conversations() -> Vec<t::Conversation> {
     with_display(|d| {
         d.state
             .chats
             .values()
-            .map(|s| Conversation {
-                convo_id: s.chat_id.clone(),
-                nickname: s.nickname.clone(),
-                message_count: (s.older_messages + s.messages.len()) as i64,
-                last_activity_ms: s.messages.last().map_or(0, |m| m.timestamp_ms as i64),
-                kind: s.kind.as_str().to_string(),
-                protocol: s.protocol.clone(),
-                peer: s.peer.clone(),
-                name: s.name.clone(),
-                description: s.description.clone(),
-                preview: s
+            .filter_map(|s| {
+                let convo_id = bounded_text_truncate::<1, 256>(&s.chat_id)?;
+                let kind = bounded_text_truncate::<1, 32>(s.kind.as_str())?;
+                let preview_str: Option<String> = s
                     .messages
                     .last()
-                    .map(|m| m.content.chars().take(PREVIEW_MAX_CHARS).collect()),
-                history_only: s.history_only,
+                    .map(|m| m.content.chars().take(PREVIEW_MAX_CHARS).collect());
+                Some(t::Conversation {
+                    convo_id,
+                    nickname: s.nickname.as_deref().map(bounded_text_or_empty::<256>),
+                    total_messages: (s.older_messages + s.messages.len()) as u64,
+                    last_activity_ms: s.messages.last().map_or(0, |m| m.timestamp_ms),
+                    kind,
+                    protocol: s
+                        .protocol
+                        .as_deref()
+                        .and_then(bounded_text_truncate::<1, 64>),
+                    peer: s
+                        .peer
+                        .as_deref()
+                        .and_then(bounded_text_truncate::<1, 256>),
+                    name: s.name.as_deref().map(bounded_text_or_empty::<256>),
+                    description: s.description.as_deref().map(bounded_text_or_empty::<1024>),
+                    preview: preview_str.as_deref().map(bounded_text_or_empty::<640>),
+                    history_only: s.history_only,
+                })
             })
             .collect()
     })
 }
 
-pub(crate) fn get_messages(convo_id: &str) -> Vec<Message> {
+pub(crate) fn get_messages(convo_id: &str) -> Vec<t::Message> {
     with_display(|d| {
         d.state
             .chats
@@ -900,12 +642,18 @@ pub(crate) fn get_messages(convo_id: &str) -> Vec<Message> {
             .map(|s| s.messages.as_slice())
             .unwrap_or(&[])
             .iter()
-            .map(|m| Message {
+            .map(|m| t::Message {
                 from_self: m.from_self,
-                content: m.content.clone(),
-                timestamp_ms: m.timestamp_ms as i64,
-                sender: m.sender.clone(),
-                message_id: m.message_id.clone(),
+                content: bounded_text_or_empty::<65536>(&m.content),
+                timestamp_ms: m.timestamp_ms,
+                sender: m
+                    .sender
+                    .as_deref()
+                    .and_then(bounded_text_truncate::<1, 256>),
+                message_id: m
+                    .message_id
+                    .as_deref()
+                    .and_then(bounded_text_truncate::<1, 256>),
                 delivered: m.delivered,
             })
             .collect()
@@ -913,27 +661,19 @@ pub(crate) fn get_messages(convo_id: &str) -> Vec<Message> {
 }
 
 pub(crate) fn send_message(convo_id: &str, content: &str) -> Result<(), CoreError> {
-    // The convo must exist before we encrypt+send. A concurrent delete between
-    // this check and the record below is a benign race (the message goes out but
-    // isn't kept for a convo the user just removed).
     check_live(convo_id)?;
 
     let message_id = with_client(|client| client.send_message(convo_id, content.as_bytes()))??;
 
-    // Size, never the text: this file is handed to whoever is diagnosing a run,
-    // and the one thing a chat log must not leak is what was said.
     tracing::info!("sent {} bytes to {convo_id}", content.len());
 
     let ts = now_ms();
-    // Record before emitting: the message is already on the wire, but if the
-    // local write fails we report failure rather than paint a "sent" bubble
-    // the next restart would lose.
     let message = message_store::Message {
         message_id: Some(message_id.clone()),
         ..chat_message(convo_id, Direction::Sent, ts, content.as_bytes())
     };
     with_display_mut(|d| record_message(d, message, false))?;
-    crate::emit_message_sent(convo_id, content, ts as i64, &message_id);
+    crate::emit_message_sent(convo_id, content, ts, &message_id);
     Ok(())
 }
 
@@ -968,65 +708,106 @@ pub(crate) fn delete_conversation(convo_id: &str) -> Result<(), CoreError> {
 
 // ── Status ───────────────────────────────────────────────────────────────────
 
-pub(crate) fn status() -> Status {
-    with_display(|d| Status {
-        convo_count: d.state.chats.len() as i64,
-        delivery_state: d.delivery_state.state.as_str().to_string(),
-        detail: d.delivery_state.detail.clone(),
+pub(crate) fn status() -> t::StatusResponse {
+    with_display(|d| t::StatusResponse {
+        total_conversations: d.state.chats.len() as u64,
+        delivery_state: map_delivery_state(d.delivery_state.state),
+        detail: bounded_text_or_empty::<1024>(&d.delivery_state.detail),
         delivery_adopted: d.delivery_state.adopted,
     })
 }
 
 // ── Inbound-side helpers (called by inbound.rs worker) ───────────────────────
 
-/// Update delivery state and emit a plugin event. No-op if `state` matches
-/// the current value. Operates on the display, which holds delivery_state.
-pub(crate) fn set_delivery_state(d: &mut Display, state: DeliveryStateKind, detail: &str) {
+struct PendingDeliveryStateEvent {
+    state: DeliveryStateKind,
+    detail: String,
+    adopted: bool,
+}
+
+fn emit_delivery_state_if_changed(ev: Option<PendingDeliveryStateEvent>) {
+    if let Some(ev) = ev {
+        crate::emit_delivery_state_changed(ev.state, &ev.detail, ev.adopted);
+    }
+}
+
+/// Update `d.delivery_state` while the display lock is held, returning the
+/// event payload to publish AFTER the lock is dropped.
+fn set_delivery_state_locked(
+    d: &mut Display,
+    state: DeliveryStateKind,
+    detail: &str,
+) -> Option<PendingDeliveryStateEvent> {
     if d.delivery_state.state == state && d.delivery_state.detail == detail {
-        return;
+        return None;
     }
     d.delivery_state.state = state;
     d.delivery_state.detail = detail.to_owned();
-    // The transitions, not the polling: this returns early while the state
-    // stands, so a line here is one thing actually changing.
     match (state, detail) {
         (DeliveryStateKind::Error, _) => tracing::error!("delivery failed: {detail}"),
         (_, "") => tracing::info!("delivery is {}", state.as_str()),
         _ => tracing::info!("delivery is {}: {detail}", state.as_str()),
     }
-    crate::emit_delivery_state_changed(state.as_str(), detail, d.delivery_state.adopted);
+    Some(PendingDeliveryStateEvent {
+        state,
+        detail: detail.to_owned(),
+        adopted: d.delivery_state.adopted,
+    })
 }
 
-/// Record delivery's `nodeStarted` as the outcome of the start this init
-/// dispatched. Every consumer's start reports to every subscriber, so one this
-/// init is not waiting for is ignored.
-pub(crate) fn record_node_started(d: &mut Display, success: bool, message: &str) {
-    if !d.delivery_state.starting {
-        return;
-    }
-    d.delivery_state.starting = false;
-    if success {
+pub(crate) fn update_delivery_state(state: DeliveryStateKind, detail: &str) {
+    let ev = with_display_mut(|d| set_delivery_state_locked(d, state, detail));
+    emit_delivery_state_if_changed(ev);
+}
+
+pub(crate) fn record_delivery_starting(adopted: bool) {
+    let ev = with_display_mut(|d| {
+        d.delivery_state.adopted = adopted;
+        d.delivery_state.starting = true;
+        set_delivery_state_locked(d, DeliveryStateKind::Initialising, "")
+    });
+    emit_delivery_state_if_changed(ev);
+}
+
+pub(crate) fn record_delivery_running(initial_state: DeliveryStateKind) {
+    let ev = with_display_mut(|d| {
+        d.delivery_state.starting = false;
         d.delivery_state.started = true;
-        set_delivery_state(d, DeliveryStateKind::Online, "");
-    } else {
-        set_delivery_state(
-            d,
-            DeliveryStateKind::Error,
-            &format!("delivery_module.start failed: {message}"),
-        );
-    }
+        d.delivery_state.adopted = true;
+        set_delivery_state_locked(d, initial_state, "")
+    });
+    emit_delivery_state_if_changed(ev);
 }
 
-/// Record a newly-observed conversation (the client's `ConversationStarted`
-/// event) and surface it, classed by `kind`. No-op for a locally-deleted or
-/// already-known conversation, except that a history-only one is live again.
-/// Called from the event consumer thread; a group first reads its shared
-/// metadata under the client lock, then records under the display lock (the
-/// two are never held at once).
+pub(crate) fn record_delivery_error(detail: &str) {
+    let ev = with_display_mut(|d| {
+        d.delivery_state.starting = false;
+        set_delivery_state_locked(d, DeliveryStateKind::Error, detail)
+    });
+    emit_delivery_state_if_changed(ev);
+}
+
+pub(crate) fn record_delivery_node_stopped() {
+    let ev = with_display_mut(|d| {
+        d.delivery_state.starting = false;
+        d.delivery_state.started = false;
+        set_delivery_state_locked(d, DeliveryStateKind::Stopped, "")
+    });
+    emit_delivery_state_if_changed(ev);
+}
+
+enum PendingConvoStartedEvent {
+    Updated(String),
+    Created {
+        convo_id: String,
+        peer_label: String,
+        kind: &'static str,
+        name: String,
+        desc: String,
+    },
+}
+
 pub(crate) fn record_conversation_started(convo_id: &str, kind: ConversationKind) {
-    // A joiner learns a group's name and description from the client, not from a
-    // local argument; a direct conversation carries none. Read it before taking
-    // the display lock so the client and display locks are never nested.
     let (name, description) = if kind == ConversationKind::Group {
         match with_client(|client| client.group_metadata(convo_id)) {
             Ok(Ok(meta)) => (non_empty(&meta.name), non_empty(&meta.desc)),
@@ -1043,22 +824,20 @@ pub(crate) fn record_conversation_started(convo_id: &str, kind: ConversationKind
         (None, None)
     };
     let protocol = protocol(convo_id);
-    with_display_mut(|d| {
-        // libchat retains crypto state across local deletes, so we still observe
-        // events for deleted convos.
+
+    let pending = with_display_mut(|d| {
         if d.state.deleted.contains(convo_id) {
-            return;
+            return None;
         }
-        // Invited back into a conversation from a previous session.
         if let Some(session) = d.state.chats.get_mut(convo_id) {
             if std::mem::take(&mut session.history_only) {
                 session.protocol = protocol;
                 if let Err(e) = persist_chat(d, convo_id) {
                     tracing::error!("saving a conversation failed after an invite back: {e}");
                 }
-                crate::emit_conversation_updated(convo_id);
+                return Some(PendingConvoStartedEvent::Updated(convo_id.to_owned()));
             }
-            return;
+            return None;
         }
         d.state.chats.insert(
             convo_id.to_owned(),
@@ -1075,37 +854,44 @@ pub(crate) fn record_conversation_started(convo_id: &str, kind: ConversationKind
                 history_only: false,
             },
         );
-        crate::emit_conversation_created(
-            convo_id,
-            false,
-            short_label(convo_id),
-            kind.as_str(),
-            name.as_deref().unwrap_or(""),
-            description.as_deref().unwrap_or(""),
-        );
-
-        // Event consumer has no caller to return to; log a failed write.
         if let Err(e) = persist_chat(d, convo_id) {
             tracing::error!("saving a conversation failed after it started: {e}");
         }
+        Some(PendingConvoStartedEvent::Created {
+            convo_id: convo_id.to_owned(),
+            peer_label: short_label(convo_id).to_owned(),
+            kind: kind.as_str(),
+            name: name.unwrap_or_default(),
+            desc: description.unwrap_or_default(),
+        })
     });
+
+    match pending {
+        Some(PendingConvoStartedEvent::Updated(id)) => {
+            crate::emit_conversation_updated(&id);
+        }
+        Some(PendingConvoStartedEvent::Created {
+            convo_id,
+            peer_label,
+            kind,
+            name,
+            desc,
+        }) => {
+            crate::emit_conversation_created(&convo_id, false, &peer_label, kind, &name, &desc);
+        }
+        None => {}
+    }
 }
 
-/// Record an inbound message (the client's `MessageReceived` event) and surface
-/// it. `account` is the sender's account address, `installation` the key of
-/// the installation it sent from. No-op for a locally-deleted conversation; an
-/// unknown conversation is created defensively (the preceding
-/// `ConversationStarted` normally creates it first). Called from the event
-/// consumer thread; takes only the display lock.
 pub(crate) fn record_message_received(
     convo_id: &str,
     content: &[u8],
     account: &str,
     installation: &str,
 ) {
-    with_display_mut(|d| {
+    let pending = with_display_mut(|d| {
         if d.state.deleted.contains(convo_id) {
-            return;
+            return None;
         }
         tracing::info!(
             "received {} bytes in {convo_id} from {}",
@@ -1121,9 +907,6 @@ pub(crate) fn record_message_received(
             .or_insert_with(|| ChatSession {
                 chat_id: convo_id.to_owned(),
                 nickname: None,
-                // Defensive fallback: ConversationStarted normally creates the
-                // session with the real kind and metadata before any message
-                // lands here.
                 kind: ConversationKind::default(),
                 name: None,
                 description: None,
@@ -1143,49 +926,42 @@ pub(crate) fn record_message_received(
             sender_installation: Some(installation.to_owned()),
             ..chat_message(convo_id, Direction::Received, ts, content)
         };
-        // Event consumer has no caller to return to; log a failed write.
         if let Err(e) = record_message(d, message, chat_changed) {
             tracing::error!("recording an inbound message failed: {e}");
         }
-        crate::emit_message_received(
-            convo_id,
-            &String::from_utf8_lossy(content),
-            ts as i64,
-            account,
-        );
+        Some((
+            String::from_utf8_lossy(content).into_owned(),
+            ts,
+            peer_learned,
+        ))
+    });
+
+    if let Some((text, ts, peer_learned)) = pending {
+        crate::emit_message_received(convo_id, &text, ts, account);
         if peer_learned {
             crate::emit_conversation_updated(convo_id);
         }
-    });
+    }
 }
 
-/// Surface a group roster change (the client's `ConversationMembersChanged`
-/// event). No-op for a locally-deleted or unknown conversation. Called from the
-/// event consumer thread; takes only the display lock, so it never waits on the
-/// client.
 pub(crate) fn record_members_changed(convo_id: &str) {
-    with_display(|d| {
-        if d.state.deleted.contains(convo_id) || !d.state.chats.contains_key(convo_id) {
-            return;
-        }
+    let should_emit = with_display(|d| {
+        !d.state.deleted.contains(convo_id) && d.state.chats.contains_key(convo_id)
+    });
+    if should_emit {
         crate::emit_members_changed(convo_id);
-    });
+    }
 }
 
-/// Surface that another member received a message this installation sent (the
-/// client's `MessageDelivered` event). Called from the event consumer thread;
-/// takes only the display lock.
 pub(crate) fn record_message_delivered(convo_id: &str, message_id: &str) {
-    with_display_mut(|d| {
-        if !d.state.deleted.contains(convo_id) && mark_delivered(d, convo_id, message_id) {
-            crate::emit_message_delivered(convo_id, message_id);
-        }
+    let should_emit = with_display_mut(|d| {
+        !d.state.deleted.contains(convo_id) && mark_delivered(d, convo_id, message_id)
     });
+    if should_emit {
+        crate::emit_message_delivered(convo_id, message_id);
+    }
 }
 
-/// Mark a sent message delivered in `chat.db` and in its chat's list. `false`
-/// for one already marked, and for an id this installation holds no message
-/// under, such as a commit's.
 fn mark_delivered(d: &mut Display, convo_id: &str, message_id: &str) -> bool {
     let stored = match d.chat_db.as_ref() {
         Some(chat_db) => persistence::mark_delivered(chat_db, convo_id, message_id)
@@ -1209,6 +985,7 @@ fn mark_delivered(d: &mut Display, convo_id: &str, message_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     use account_log::{AccountAddr, SignedAccountLog};
 
@@ -1217,57 +994,21 @@ mod tests {
     const KEY: &str = "rust-chat-test";
 
     #[test]
-    fn delivery_config_without_a_file_uses_the_preset() {
-        let (config, source) = delivery_config("logos.dev", None).unwrap();
-        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
-        assert_eq!(config["mode"], "Core");
-        assert_eq!(config["preset"], "logos.dev");
-        assert_eq!(config["messagingOverrides"]["logLevel"], "ERROR");
-        assert_eq!(source, "preset logos.dev");
-    }
-
-    #[test]
-    fn delivery_config_file_takes_precedence_over_the_preset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("delivery.json");
-        let file = r#"{"mode":"Core","messagingOverrides":{"cluster-id":42,"entry-node":["/ip4/127.0.0.1/tcp/30303/p2p/16Uiu2"]}}"#;
-        std::fs::write(&path, file).unwrap();
-        let path = path.to_str().unwrap();
-
-        let (config, source) = delivery_config("logos.test", Some(path)).unwrap();
-        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    fn registry_url_precedence_env_over_config_over_default() {
+        assert_eq!(resolve_registry_url(None, None), DEFAULT_REGISTRY_URL);
         assert_eq!(
-            config,
-            serde_json::from_str::<serde_json::Value>(file).unwrap()
+            resolve_registry_url(None, Some("https://cfg.example.org".into())),
+            "https://cfg.example.org"
         );
-        assert_eq!(source, format!("config file {path}"));
-    }
-
-    #[test]
-    fn delivery_config_file_must_hold_a_json_object() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing.json");
-        let invalid = dir.path().join("invalid.json");
-        let array = dir.path().join("array.json");
-        std::fs::write(&invalid, "{ not json").unwrap();
-        std::fs::write(&array, "[1, 2]").unwrap();
-
-        for path in [&missing, &invalid, &array] {
-            let err = delivery_config("logos.test", Some(path.to_str().unwrap())).unwrap_err();
-            assert!(err.starts_with(DELIVERY_CONFIG_PATH_ENV), "{err}");
-        }
-    }
-
-    #[test]
-    fn registry_url_falls_back_to_devnet() {
-        assert_eq!(registry_url(None), DEFAULT_REGISTRY_URL);
         assert_eq!(
-            registry_url(Some("https://kc.example.org".into())),
-            "https://kc.example.org"
+            resolve_registry_url(
+                Some("https://env.example.org".into()),
+                Some("https://cfg.example.org".into())
+            ),
+            "https://env.example.org"
         );
     }
 
-    /// One registry that every launch reads and publishes to.
     #[derive(Clone, Default)]
     struct Registry(Arc<Mutex<HashMap<AccountAddr, SignedAccountLog>>>);
 
@@ -1287,7 +1028,6 @@ mod tests {
         }
     }
 
-    /// A registry that cannot be reached.
     #[derive(Clone)]
     struct Unreachable;
 
@@ -1340,7 +1080,6 @@ mod tests {
         assert_eq!(now_endorsed.len(), 1);
         assert_ne!(now_endorsed, endorsed);
 
-        // The log now holds a revoke, and the next one still names the right entry.
         start_installation(&chat_db, registry.clone()).unwrap();
         let (last_endorsed, last_revoked) = chat_signers(&registry, &addr);
         assert_eq!(last_revoked, [endorsed, now_endorsed].concat());
@@ -1500,16 +1239,20 @@ mod tests {
 
         let peer = list_conversations()
             .into_iter()
-            .find(|c| c.convo_id == CONVO)
-            .and_then(|c| c.peer);
+            .find(|c| c.convo_id.as_str() == CONVO)
+            .and_then(|c| c.peer)
+            .map(|p| p.into_string());
         assert_eq!(peer.as_deref(), Some("raya-account"));
     }
 
+    static DELIVERY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn only_a_delivery_that_never_started_is_retried() {
+        let _guard = DELIVERY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         with_display_mut(|d| {
             d.delivery_state = DeliveryState::initialising();
-            set_delivery_state(d, DeliveryStateKind::Error, "createNode failed");
+            let _ = set_delivery_state_locked(d, DeliveryStateKind::Error, "route failed");
         });
 
         assert!(claim_delivery_retry());
@@ -1524,7 +1267,7 @@ mod tests {
 
         with_display_mut(|d| {
             d.delivery_state.started = true;
-            set_delivery_state(d, DeliveryStateKind::Error, "connection lost");
+            let _ = set_delivery_state_locked(d, DeliveryStateKind::Error, "connection lost");
         });
         assert!(
             !claim_delivery_retry(),
@@ -1532,55 +1275,22 @@ mod tests {
         );
     }
 
-    fn display_starting() -> Display {
-        Display {
-            delivery_state: DeliveryState {
-                starting: true,
-                ..DeliveryState::initialising()
-            },
-            ..Display::default()
-        }
-    }
-
     #[test]
-    fn online_comes_with_the_node_started() {
-        let mut d = display_starting();
+    fn delivery_running_and_stopped_transitions_update_status() {
+        let _guard = DELIVERY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        record_delivery_starting(true);
+        assert_eq!(status().delivery_state, t::DeliveryState::Initialising);
+        assert!(status().delivery_adopted);
 
-        record_node_started(&mut d, true, "");
+        record_delivery_running(DeliveryStateKind::Offline);
+        assert_eq!(status().delivery_state, t::DeliveryState::Offline);
+        assert!(with_display(|d| d.delivery_state.started));
 
-        assert_eq!(d.delivery_state.state, DeliveryStateKind::Online);
-        assert!(d.delivery_state.started);
-        assert!(!d.delivery_state.starting);
-    }
+        update_delivery_state(DeliveryStateKind::Online, "");
+        assert_eq!(status().delivery_state, t::DeliveryState::Online);
 
-    #[test]
-    fn a_failed_start_is_an_error_before_the_node_started() {
-        let mut d = display_starting();
-
-        record_node_started(&mut d, false, "relay unavailable");
-
-        assert_eq!(
-            (d.delivery_state.state, d.delivery_state.detail.as_str()),
-            (
-                DeliveryStateKind::Error,
-                "delivery_module.start failed: relay unavailable"
-            )
-        );
-        assert!(!d.delivery_state.started, "so the next init retries it");
-    }
-
-    #[test]
-    fn a_start_this_init_does_not_wait_for_is_ignored() {
-        let mut d = Display {
-            delivery_state: DeliveryState::initialising(),
-            ..Display::default()
-        };
-        record_node_started(&mut d, true, "");
-        assert_eq!(d.delivery_state.state, DeliveryStateKind::Initialising);
-
-        d.delivery_state.starting = true;
-        record_node_started(&mut d, true, "");
-        record_node_started(&mut d, false, "another consumer's start failed");
-        assert_eq!(d.delivery_state.state, DeliveryStateKind::Online);
+        record_delivery_node_stopped();
+        assert_eq!(status().delivery_state, t::DeliveryState::Stopped);
+        assert!(!with_display(|d| d.delivery_state.started));
     }
 }

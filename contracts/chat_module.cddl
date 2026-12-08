@@ -1,0 +1,258 @@
+; -- metadata --
+_module = "chat_module"
+
+; chat_module v1: end-to-end encrypted chat over delivery_module on logos-core-nim.
+; Wraps logos-generic-chat (libchat) as a native logos-sdk-rust cdylib running in
+; its own logos-module-host process (placement: "process").
+
+; -- common types --
+
+chat.failure_code =
+  "not-initialised" /
+  "not-found" /
+  "history-only" /
+  "invalid-argument" /
+  "delivery-error" /
+  "account-error" /
+  "internal"
+
+chat.failure = {
+  code: chat.failure_code,
+  ? detail: tstr .size (1..1024),
+}
+
+chat.delivery_state =
+  "initialising" /
+  "online" /
+  "offline" /
+  "error" /
+  "stopped"
+
+chat.conversation = {
+  convo_id: tstr .size (1..256),
+  ? nickname: tstr .size (0..256),
+  total_messages: uint64,
+  last_activity_ms: uint64,
+  kind: tstr .size (1..32),
+  ? protocol: tstr .size (1..64),
+  ? peer: tstr .size (1..256),
+  ? name: tstr .size (0..256),
+  ? description: tstr .size (0..1024),
+  ? preview: tstr .size (0..640),
+  history_only: bool,
+}
+
+chat.message = {
+  from_self: bool,
+  content: tstr .size (0..65536),
+  timestamp_ms: uint64,
+  ? sender: tstr .size (1..256),
+  ? message_id: tstr .size (1..256),
+  delivered: bool,
+}
+
+chat.group_member = {
+  address: tstr .size (1..256),
+  pending: bool,
+}
+
+; -- lifecycle --
+
+chat.init_request = {
+  ? delivery_preset: tstr .size (0..128),
+  ? log_level: tstr .size (0..32),
+}
+
+chat.init_response =
+  {} /
+  { failure: chat.failure }
+
+chat.shutdown_request = {}
+
+chat.shutdown_response =
+  {} /
+  { failure: chat.failure }
+
+chat.get_log_path_request = {}
+
+chat.get_log_path_response = {
+  log_path: tstr .size (0..4096),
+}
+
+chat.health_request = {}
+
+chat.health_response = {
+  healthy: bool,
+}
+
+; -- identity --
+
+chat.get_address_request = {}
+
+chat.get_address_response = {
+  address: tstr .size (0..256),
+}
+
+chat.get_display_name_request = {
+  address: tstr .size (0..256),
+}
+
+chat.get_display_name_response = {
+  display_name: tstr .size (0..256),
+}
+
+chat.set_display_name_request = {
+  display_name: tstr .size (0..256),
+}
+
+chat.set_display_name_response =
+  {} /
+  { failure: chat.failure }
+
+; -- conversations & messages --
+
+chat.create_conversation_request = {
+  peer_address: tstr .size (1..256),
+}
+
+chat.create_conversation_response =
+  { convo_id: tstr .size (1..256) } /
+  { failure: chat.failure }
+
+chat.create_group_conversation_request = {
+  name: tstr .size (0..256),
+  desc: tstr .size (0..1024),
+}
+
+chat.create_group_conversation_response =
+  { convo_id: tstr .size (1..256) } /
+  { failure: chat.failure }
+
+chat.add_group_members_request = {
+  convo_id: tstr .size (1..256),
+  peer_addresses: [* tstr .size (1..256)],
+}
+
+chat.add_group_members_response =
+  {} /
+  { failure: chat.failure }
+
+chat.list_conversations_request = {}
+
+chat.list_conversations_response = {
+  conversations: [* chat.conversation],
+}
+
+chat.get_messages_request = {
+  convo_id: tstr .size (1..256),
+}
+
+chat.get_messages_response = {
+  messages: [* chat.message],
+}
+
+chat.list_group_members_request = {
+  convo_id: tstr .size (1..256),
+}
+
+chat.list_group_members_response = {
+  members: [* chat.group_member],
+}
+
+chat.get_debug_data_request = {
+  convo_id: tstr .size (1..256),
+}
+
+chat.get_debug_data_response =
+  { json: tstr .size (0..262144) } /
+  { failure: chat.failure }
+
+chat.send_message_request = {
+  convo_id: tstr .size (1..256),
+  content: tstr .size (1..65536),
+}
+
+chat.send_message_response =
+  {} /
+  { failure: chat.failure }
+
+chat.set_conversation_nickname_request = {
+  convo_id: tstr .size (1..256),
+  nickname: tstr .size (0..256),
+}
+
+chat.set_conversation_nickname_response =
+  {} /
+  { failure: chat.failure }
+
+chat.delete_conversation_request = {
+  convo_id: tstr .size (1..256),
+}
+
+chat.delete_conversation_response =
+  {} /
+  { failure: chat.failure }
+
+; -- status --
+
+chat.status_request = {}
+
+chat.status_response = {
+  total_conversations: uint64,
+  delivery_state: chat.delivery_state,
+  detail: tstr .size (0..1024),
+  delivery_adopted: bool,
+}
+
+; -- events --
+
+chat.message_received_event = {
+  convo_id: tstr .size (1..256),
+  content: tstr .size (0..65536),
+  timestamp_ms: uint64,
+  sender: tstr .size (0..256),
+}
+
+chat.message_sent_event = {
+  convo_id: tstr .size (1..256),
+  content: tstr .size (0..65536),
+  timestamp_ms: uint64,
+  message_id: tstr .size (0..256),
+}
+
+chat.message_delivered_event = {
+  convo_id: tstr .size (1..256),
+  message_id: tstr .size (1..256),
+}
+
+chat.conversation_created_event = {
+  convo_id: tstr .size (1..256),
+  is_outgoing: bool,
+  peer_label: tstr .size (0..256),
+  kind: tstr .size (1..32),
+  name: tstr .size (0..256),
+  desc: tstr .size (0..1024),
+}
+
+chat.conversation_updated_event = {
+  convo_id: tstr .size (1..256),
+}
+
+chat.members_changed_event = {
+  convo_id: tstr .size (1..256),
+}
+
+chat.conversation_deleted_event = {
+  convo_id: tstr .size (1..256),
+}
+
+chat.delivery_state_changed_event = {
+  delivery_state: chat.delivery_state,
+  detail: tstr .size (0..1024),
+  delivery_adopted: bool,
+}
+
+chat.display_name_changed_event = {
+  address: tstr .size (1..256),
+  display_name: tstr .size (0..256),
+}

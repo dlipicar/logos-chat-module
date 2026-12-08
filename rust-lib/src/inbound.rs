@@ -1,87 +1,87 @@
-//! Background workers bridging delivery_module and the libchat client.
+//! Background workers bridging `delivery_module` v1 and the libchat client.
 //!
 //! Two workers run alongside the client's own inbound worker:
-//! * The bridge ([`run_bridge`]) drains delivery_module's events: `messageReceived`
-//!   payloads, and those a fetch found in Store, are pushed to the client's
-//!   inbound channel; `nodeStarted` and
-//!   `connectionStateChanged` drive local `delivery_state`; `messagePropagated` and
-//!   `messageError` for this module's sends are reported to the client; and the
-//!   subscription requests the core made before delivery_module's node started are
-//!   forwarded to it once the node has.
+//! * The bridge ([`run_bridge`]) owns the `logos_sdk::consumer::RouteSet` and
+//!   event subscriptions to `delivery_module`. On [`BootstrapCmd::Connect`] it
+//!   opens a route to `delivery_module`, subscribes to its events
+//!   (`message_received_event`, `message_propagated_event`,
+//!   `message_sent_event`, `message_error_event`, `node_state_changed_event`,
+//!   `connection_status_changed_event`), ensures the node is running, checks
+//!   connectivity, and drains queued topic subscriptions. On
+//!   [`BootstrapCmd::Stop`] it unsubscribes and closes the `RouteSet` cleanly.
 //! * The event consumer ([`run_events`]) drains the client's `Event` stream and
-//!   records each observation in the display history, emitting the matching plugin
-//!   events. It lists a started conversation only once delivery_module has answered
-//!   every subscription sent before it.
-//!
-//! The delivery_module subscriptions are set up in `init` (before the node starts,
-//! so the events emitted during start aren't missed) and the resulting
-//! `EventSubscription`s are moved into the bridge.
+//!   records each observation in the display history, publishing the matching
+//!   contract events (outside any mutex).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
-use logos_generic_chat::{
-    ConversationClass, DeliveryReport, Event, InboundPayload, PublishReceipt,
-};
-use logos_rust_sdk::{EventData, EventSubscription};
+use crossbeam_channel::{select, Receiver, Sender};
+use logos_generic_chat::{ConversationClass, DeliveryReport, Event, InboundPayload};
+use logos_sdk::consumer::{RouteSet, Subscription};
+use logos_sdk::failure::ErrorCode;
 
 use crate::actions::{
-    record_conversation_started, record_members_changed, record_message_delivered,
-    record_message_received, record_node_started, set_delivery_state,
+    record_conversation_started, record_delivery_error, record_delivery_node_stopped,
+    record_delivery_running, record_delivery_starting, record_members_changed,
+    record_message_delivered, record_message_received, update_delivery_state,
 };
-use crate::delivery::Subscribes;
-use crate::delivery_module::MessageReceivedEvent;
-use crate::module::{with_display, with_display_mut, DeliveryStateKind};
+use crate::delivery::{
+    delivery_info, format_delivery_failure, DeliveryClientHandle, SendOutcomes, Subscribes,
+    TOPIC_PREFIX,
+};
+use crate::generated::delivery_module_client::Client as DeliveryClient;
+use crate::generated::delivery_module_types::delivery as dt;
+use crate::logos_module;
+use crate::module::{with_display, DeliveryStateKind};
 use crate::persistence::ConversationKind;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// What the bridge hears about sends: the message hash delivery_module returned
-/// for each of this module's sends, with the receipt `publish` returned for it,
-/// and delivery_module's `messagePropagated` and `messageError`, which every
-/// subscriber gets for every module's sends. `reports` is where the client
-/// learns the outcome.
-pub(crate) struct SendEvents {
-    pub(crate) accepted: Receiver<(String, PublishReceipt)>,
-    pub(crate) propagated: EventSubscription,
-    pub(crate) failed: EventSubscription,
-    pub(crate) reports: Sender<DeliveryReport>,
+/// Control commands sent to the bridge worker.
+pub(crate) enum BootstrapCmd {
+    /// Open (or re-open) the route to `delivery_module` and synchronize its
+    /// lifecycle & connectivity state.
+    Connect,
+    /// Unsubscribe, close the route set, and exit the bridge thread.
+    Stop,
 }
 
-/// What the bridge forwards to the client: delivery_module's `messageReceived`,
-/// and the messages a fetch found in Store. `inbound_tx` is the client's inbound
-/// channel.
-pub(crate) struct ReceiveEvents {
-    pub(crate) messages: EventSubscription,
-    pub(crate) fetched: Receiver<MessageReceivedEvent>,
-    pub(crate) inbound_tx: Sender<InboundPayload>,
+enum DeliveryEvent {
+    MessageReceived(dt::MessageReceivedEvent),
+    MessagePropagated(dt::MessagePropagatedEvent),
+    MessageSent(dt::MessageSentEvent),
+    MessageError(dt::MessageErrorEvent),
+    NodeStateChanged(dt::NodeStateChangedEvent),
+    ConnectionStatusChanged(dt::ConnectionStatusChangedEvent),
+    RouteEnded(ErrorCode),
 }
 
 pub(crate) fn spawn_bridge(
     stop: Arc<AtomicBool>,
-    receives: ReceiveEvents,
-    node_started: EventSubscription,
-    conn: Option<EventSubscription>,
+    bootstrap_rx: Receiver<BootstrapCmd>,
+    inbound_tx: Sender<InboundPayload>,
     subscribe_rx: Receiver<String>,
     subscribes: Subscribes,
-    sends: SendEvents,
+    delivery_handle: DeliveryClientHandle,
+    outcomes: SendOutcomes,
+    reports_tx: Sender<DeliveryReport>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("rust-chat-bridge".into())
         .spawn(move || {
             run_bridge(
                 stop,
-                receives,
-                node_started,
-                conn,
+                bootstrap_rx,
+                inbound_tx,
                 subscribe_rx,
                 subscribes,
-                sends,
+                delivery_handle,
+                outcomes,
+                reports_tx,
             )
         })
         .expect("failed to spawn bridge thread")
@@ -94,146 +94,457 @@ pub(crate) fn spawn_events(events: Receiver<Event>, subscribes: Subscribes) -> J
         .expect("failed to spawn events thread")
 }
 
+struct ActiveDelivery {
+    route_set: RouteSet,
+    client: DeliveryClient,
+    subs: Vec<Subscription>,
+}
+
+impl ActiveDelivery {
+    fn teardown(mut self, delivery_handle: &DeliveryClientHandle) {
+        delivery_handle.clear();
+        for sub in self.subs.drain(..) {
+            let _ = sub.unsubscribe();
+        }
+        self.route_set.close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_bridge(
     stop: Arc<AtomicBool>,
-    receives: ReceiveEvents,
-    node_started: EventSubscription,
-    mut conn: Option<EventSubscription>,
+    bootstrap_rx: Receiver<BootstrapCmd>,
+    inbound_tx: Sender<InboundPayload>,
     subscribe_rx: Receiver<String>,
     subscribes: Subscribes,
-    sends: SendEvents,
+    delivery_handle: DeliveryClientHandle,
+    outcomes: SendOutcomes,
+    reports_tx: Sender<DeliveryReport>,
 ) {
-    let ReceiveEvents {
-        messages,
-        fetched,
-        inbound_tx,
-    } = receives;
-    let mut node_started = Some(node_started);
+    let (event_tx, event_rx) = crossbeam_channel::unbounded::<DeliveryEvent>();
+    let mut active: Option<ActiveDelivery> = None;
     let mut seen = SeenMessages::default();
-    let mut propagated = Some(sends.propagated);
-    let mut failed = Some(sends.failed);
-    let mut outcomes = SendOutcomes::default();
-    // The receiver is the client's worker; if it has gone away the client is being
-    // dropped and the bridge is about to stop, so a failed send is benign.
-    let report = |report: Option<DeliveryReport>| {
-        if let Some(report) = report {
-            let _ = sends.reports.send(report);
+
+    let report = |maybe: Option<DeliveryReport>| {
+        if let Some(r) = maybe {
+            let _ = reports_tx.send(r);
         }
     };
-    while !stop.load(Ordering::Relaxed) {
-        match messages.receiver().recv_timeout(POLL_INTERVAL) {
-            Ok(evt) => forward_message(&evt, &inbound_tx, &mut seen),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        while let Ok(msg) = fetched.try_recv() {
-            forward_unseen(msg, &inbound_tx, &mut seen);
-        }
 
-        drain(&mut node_started, |evt| {
-            if let Some(started) =
-                crate::delivery_module::DeliveryModuleClient::decode_node_started(evt)
-            {
-                with_display_mut(|d| record_node_started(d, started.success, &started.message));
-            }
-        });
-        drain(&mut conn, |evt| {
-            if let Some(state) =
-                crate::delivery_module::DeliveryModuleClient::decode_connection_state_changed(evt)
-            {
-                handle_connection_state(&state.connection_status);
-            }
-        });
-
-        while let Ok((message_hash, receipt)) = sends.accepted.try_recv() {
-            report(outcomes.accepted(message_hash, receipt));
+    while !stop.load(Ordering::SeqCst) {
+        select! {
+            recv(bootstrap_rx) -> cmd => match cmd {
+                Ok(BootstrapCmd::Connect) => {
+                    if let Some(old) = active.take() {
+                        old.teardown(&delivery_handle);
+                    }
+                    match connect_delivery(&event_tx, &delivery_handle) {
+                        Ok(conn) => {
+                            let client = conn.client.clone();
+                            active = Some(conn);
+                            sync_delivery_node(&client, &subscribe_rx, &subscribes);
+                        }
+                        Err(detail) => {
+                            record_delivery_error(&detail);
+                        }
+                    }
+                }
+                Ok(BootstrapCmd::Stop) | Err(_) => break,
+            },
+            recv(event_rx) -> evt => match evt {
+                Ok(DeliveryEvent::MessageReceived(msg)) => {
+                    forward_message(msg, &inbound_tx, &mut seen);
+                }
+                Ok(DeliveryEvent::MessagePropagated(ev)) => {
+                    report(outcomes.delivered(
+                        ev.correlation.0.as_bytes(),
+                        ev.request_id.0.as_str(),
+                        ev.message_hash.0.as_str(),
+                    ));
+                }
+                Ok(DeliveryEvent::MessageSent(ev)) => {
+                    report(outcomes.delivered(
+                        ev.correlation.0.as_bytes(),
+                        ev.request_id.0.as_str(),
+                        ev.message_hash.0.as_str(),
+                    ));
+                }
+                Ok(DeliveryEvent::MessageError(ev)) => {
+                    let detail = match &ev.detail {
+                        Some(d) => format!("{:?}: {}", ev.reason, d.as_str()),
+                        None => format!("{:?}", ev.reason),
+                    };
+                    report(outcomes.failed(
+                        ev.correlation.0.as_bytes(),
+                        ev.request_id.0.as_str(),
+                        detail,
+                    ));
+                }
+                Ok(DeliveryEvent::NodeStateChanged(ev)) => {
+                    let client = active.as_ref().map(|a| a.client.clone());
+                    handle_node_state_changed(
+                        ev,
+                        client.as_ref(),
+                        &subscribe_rx,
+                        &subscribes,
+                    );
+                }
+                Ok(DeliveryEvent::ConnectionStatusChanged(ev)) => {
+                    handle_connection_status(&ev.status);
+                }
+                Ok(DeliveryEvent::RouteEnded(code)) => {
+                    tracing::warn!("delivery_module route ended ({code:?})");
+                    if let Some(old) = active.take() {
+                        old.teardown(&delivery_handle);
+                    }
+                    record_delivery_error(&format!("delivery_module route ended ({code:?})"));
+                }
+                Err(_) => break,
+            },
+            default(POLL_INTERVAL) => {}
         }
-        drain(&mut propagated, |evt| {
-            let Some(propagated) =
-                crate::delivery_module::DeliveryModuleClient::decode_message_propagated(evt)
-            else {
-                tracing::warn!("inbound: messagePropagated payload missing or malformed");
-                return;
-            };
-            report(outcomes.propagated(propagated.message_hash));
-        });
-        drain(&mut failed, |evt| {
-            let Some(failed) =
-                crate::delivery_module::DeliveryModuleClient::decode_message_error(evt)
-            else {
-                tracing::warn!("inbound: messageError payload missing or malformed");
-                return;
-            };
-            report(outcomes.failed(
-                failed.message_hash,
-                format!("{}: {}", failed.kind, failed.error),
-            ));
-        });
 
         forward_subscriptions(&subscribe_rx, &subscribes);
     }
+
+    if let Some(old) = active.take() {
+        old.teardown(&delivery_handle);
+    }
 }
 
-/// Hand each pending event of `sub` to `handle`. On Disconnected, drop the
-/// subscription so we stop re-polling a dead one.
-fn drain(sub: &mut Option<EventSubscription>, mut handle: impl FnMut(&EventData)) {
-    let Some(events) = sub else {
-        return;
-    };
-    let disconnected = loop {
-        match events.receiver().try_recv() {
-            Ok(evt) => handle(&evt),
-            Err(TryRecvError::Empty) => break false,
-            Err(TryRecvError::Disconnected) => break true,
+fn connect_delivery(
+    event_tx: &Sender<DeliveryEvent>,
+    delivery_handle: &DeliveryClientHandle,
+) -> Result<ActiveDelivery, String> {
+    let services = logos_module::current_services()
+        .ok_or_else(|| "chat_module has no active runtime services".to_owned())?;
+    let route_set = RouteSet::new(services)
+        .map_err(|e| format!("create RouteSet failed: {}", logos_module::format_sdk_failure(&e)))?;
+
+    let tx_end = event_tx.clone();
+    let (client, _route) = match logos_module::open_delivery_route(
+        &route_set,
+        Some(Box::new(move |code| {
+            let _ = tx_end.send(DeliveryEvent::RouteEnded(code));
+        })),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            route_set.close();
+            return Err(format!(
+                "open route to delivery_module failed: {}",
+                logos_module::format_sdk_failure(&e)
+            ));
         }
     };
-    if disconnected {
-        *sub = None;
-    }
-}
 
-/// Decode a `messageReceived` event and push its payload to the client's inbound
-/// channel. Only chat topics pass: delivery_module's node serves every module that
-/// loads it, and its `messageReceived` carries each topic any of them subscribed.
-/// `Core::handle_payload` (inside the client) discriminates the rest.
-fn forward_message(evt: &EventData, inbound_tx: &Sender<InboundPayload>, seen: &mut SeenMessages) {
-    let Some(msg) = crate::delivery_module::DeliveryModuleClient::decode_message_received(evt)
-    else {
-        tracing::warn!("inbound: messageReceived payload missing or malformed");
-        return;
+    let subs = match subscribe_all(&client, event_tx) {
+        Ok(subs) => subs,
+        Err(e) => {
+            route_set.close();
+            return Err(e);
+        }
     };
-    if !msg.content_topic.starts_with(crate::delivery::TOPIC_PREFIX) {
-        return;
-    }
-    forward_unseen(msg, inbound_tx, seen);
+
+    delivery_handle.set_client(client.clone());
+    Ok(ActiveDelivery {
+        route_set,
+        client,
+        subs,
+    })
 }
 
-/// Push a message's payload to the client's inbound channel, once per hash.
-fn forward_unseen(
-    msg: MessageReceivedEvent,
+fn subscribe_all(
+    client: &DeliveryClient,
+    event_tx: &Sender<DeliveryEvent>,
+) -> Result<Vec<Subscription>, String> {
+    let mut subs = Vec::with_capacity(6);
+
+    let tx = event_tx.clone();
+    subs.push(
+        client
+            .subscribe_message_received_event(
+                move |ev| {
+                    let _ = tx.send(DeliveryEvent::MessageReceived(ev));
+                },
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "subscribe(message_received_event) failed: {}",
+                    logos_module::format_sdk_failure(&e)
+                )
+            })?,
+    );
+
+    let tx = event_tx.clone();
+    subs.push(
+        client
+            .subscribe_message_propagated_event(
+                move |ev| {
+                    let _ = tx.send(DeliveryEvent::MessagePropagated(ev));
+                },
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "subscribe(message_propagated_event) failed: {}",
+                    logos_module::format_sdk_failure(&e)
+                )
+            })?,
+    );
+
+    let tx = event_tx.clone();
+    subs.push(
+        client
+            .subscribe_message_sent_event(
+                move |ev| {
+                    let _ = tx.send(DeliveryEvent::MessageSent(ev));
+                },
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "subscribe(message_sent_event) failed: {}",
+                    logos_module::format_sdk_failure(&e)
+                )
+            })?,
+    );
+
+    let tx = event_tx.clone();
+    subs.push(
+        client
+            .subscribe_message_error_event(
+                move |ev| {
+                    let _ = tx.send(DeliveryEvent::MessageError(ev));
+                },
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "subscribe(message_error_event) failed: {}",
+                    logos_module::format_sdk_failure(&e)
+                )
+            })?,
+    );
+
+    let tx = event_tx.clone();
+    subs.push(
+        client
+            .subscribe_node_state_changed_event(
+                move |ev| {
+                    let _ = tx.send(DeliveryEvent::NodeStateChanged(ev));
+                },
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "subscribe(node_state_changed_event) failed: {}",
+                    logos_module::format_sdk_failure(&e)
+                )
+            })?,
+    );
+
+    let tx = event_tx.clone();
+    match client.subscribe_connection_status_changed_event(
+        move |ev| {
+            let _ = tx.send(DeliveryEvent::ConnectionStatusChanged(ev));
+        },
+        None,
+    ) {
+        Ok(sub) => subs.push(sub),
+        Err(e) => {
+            tracing::error!(
+                "subscribe(connection_status_changed_event) failed: {}",
+                logos_module::format_sdk_failure(&e)
+            );
+        }
+    }
+
+    Ok(subs)
+}
+
+/// Checks `delivery_module.node_state()`, calls `delivery_module.start()` if
+/// `Stopped` or `Failed`, queries `connection_status()` once `Running`, and
+/// drains queued topic subscriptions.
+fn sync_delivery_node(
+    client: &DeliveryClient,
+    subscribe_rx: &Receiver<String>,
+    subscribes: &Subscribes,
+) {
+    // logosd manages the shared delivery_module instance.
+    record_delivery_starting(true);
+
+    match client.node_state(&dt::NodeStateRequest {}) {
+        Ok(dt::NodeStateResponse::MapState(st)) => match st.state {
+            dt::NodeStatus::Running => {
+                let initial = query_initial_connectivity(client);
+                record_delivery_running(initial);
+                forward_subscriptions(subscribe_rx, subscribes);
+            }
+            dt::NodeStatus::Starting => {
+                tracing::info!("delivery_module is starting; waiting for node_state_changed_event");
+            }
+            dt::NodeStatus::Stopped | dt::NodeStatus::Failed => {
+                tracing::info!(
+                    "delivery_module is {:?}; invoking delivery.start()",
+                    st.state
+                );
+                match client.start(&dt::StartRequest {}) {
+                    Ok(dt::StartResponse::MapState(started)) => match started.state {
+                        dt::NodeStatus::Running => {
+                            let initial = query_initial_connectivity(client);
+                            record_delivery_running(initial);
+                            forward_subscriptions(subscribe_rx, subscribes);
+                        }
+                        dt::NodeStatus::Starting => {
+                            tracing::info!(
+                                "delivery_module.start returned starting; waiting for running"
+                            );
+                        }
+                        other => {
+                            record_delivery_error(&format!(
+                                "delivery_module.start returned unexpected state {other:?}"
+                            ));
+                        }
+                    },
+                    Ok(dt::StartResponse::MapFailure(f)) => {
+                        record_delivery_error(&format!(
+                            "delivery_module.start failed: {}",
+                            format_delivery_failure(&f.failure)
+                        ));
+                    }
+                    Err(e) => {
+                        record_delivery_error(&format!(
+                            "delivery_module.start error: {}",
+                            logos_module::format_sdk_failure(&e)
+                        ));
+                    }
+                }
+            }
+            dt::NodeStatus::Stopping => {
+                record_delivery_error("delivery_module is stopping");
+            }
+        },
+        Ok(dt::NodeStateResponse::MapFailure(f)) => {
+            record_delivery_error(&format!(
+                "delivery_module.node_state failed: {}",
+                format_delivery_failure(&f.failure)
+            ));
+        }
+        Err(e) => {
+            record_delivery_error(&format!(
+                "delivery_module.node_state error: {}",
+                logos_module::format_sdk_failure(&e)
+            ));
+        }
+    }
+}
+
+fn query_initial_connectivity(client: &DeliveryClient) -> DeliveryStateKind {
+    match client.connection_status(&dt::ConnectionStatusRequest {}) {
+        Ok(dt::ConnectionStatusResponse::MapStatus(s)) => map_connectivity_status(&s.status),
+        Ok(dt::ConnectionStatusResponse::MapFailure(f)) => {
+            tracing::warn!(
+                "delivery_module.connection_status failed: {}",
+                format_delivery_failure(&f.failure)
+            );
+            DeliveryStateKind::Online
+        }
+        Err(e) => {
+            tracing::warn!(
+                "delivery_module.connection_status error: {}",
+                logos_module::format_sdk_failure(&e)
+            );
+            DeliveryStateKind::Online
+        }
+    }
+}
+
+fn handle_node_state_changed(
+    ev: dt::NodeStateChangedEvent,
+    client: Option<&DeliveryClient>,
+    subscribe_rx: &Receiver<String>,
+    subscribes: &Subscribes,
+) {
+    match ev.state {
+        dt::NodeStatus::Running => {
+            let initial = client
+                .map(query_initial_connectivity)
+                .unwrap_or(DeliveryStateKind::Online);
+            record_delivery_running(initial);
+            forward_subscriptions(subscribe_rx, subscribes);
+        }
+        dt::NodeStatus::Starting => {
+            record_delivery_starting(true);
+        }
+        dt::NodeStatus::Failed => {
+            let detail = match &ev.reason {
+                Some(r) => format!("delivery_module failed: {}", r.as_str()),
+                None => "delivery_module failed".to_owned(),
+            };
+            record_delivery_error(&detail);
+        }
+        dt::NodeStatus::Stopped | dt::NodeStatus::Stopping => {
+            record_delivery_node_stopped();
+        }
+    }
+}
+
+fn handle_connection_status(status: &dt::ConnectivityStatus) {
+    let next = with_display(|d| connection_transition(d.delivery_state.started, status));
+    if let Some(next) = next {
+        update_delivery_state(next, "");
+    }
+}
+
+/// Maps `delivery.connectivity_status` to `chat.delivery_state`.
+pub(crate) fn map_connectivity_status(status: &dt::ConnectivityStatus) -> DeliveryStateKind {
+    match status {
+        dt::ConnectivityStatus::Connected | dt::ConnectivityStatus::PartiallyConnected => {
+            DeliveryStateKind::Online
+        }
+        dt::ConnectivityStatus::Disconnected => DeliveryStateKind::Offline,
+    }
+}
+
+/// Connectivity events are ignored until `delivery_module` has reported
+/// `Running`; once running they drive `Online` / `Offline`.
+pub(crate) fn connection_transition(
+    started: bool,
+    status: &dt::ConnectivityStatus,
+) -> Option<DeliveryStateKind> {
+    if !started {
+        return None;
+    }
+    Some(map_connectivity_status(status))
+}
+
+/// Filter `delivery.message_received_event` to chat topics and forward unseen
+/// payloads to the libchat client's inbound channel.
+fn forward_message(
+    msg: dt::MessageReceivedEvent,
     inbound_tx: &Sender<InboundPayload>,
     seen: &mut SeenMessages,
 ) {
-    if !seen.first_sighting(&msg.message_hash) {
-        tracing::debug!(
-            "inbound: dropped a repeat of {} ({})",
-            msg.message_hash,
-            msg.source
-        );
+    if !msg.content_topic.0.as_str().starts_with(TOPIC_PREFIX) {
         return;
     }
-    // The receiver is the client's worker; if it has gone away the client is being
-    // dropped and the bridge is about to stop, so a failed send is benign.
+    let hash = msg.message_hash.0.as_str();
+    if !hash.is_empty() && !seen.first_sighting(hash) {
+        tracing::debug!("inbound: dropped a repeat of {hash} ({:?})", msg.source);
+        return;
+    }
     let _ = inbound_tx.send(InboundPayload {
-        data: msg.payload,
-        delivery_info: crate::delivery::delivery_info(&msg.message_hash),
+        data: msg.payload.into_vec(),
+        delivery_info: delivery_info(hash),
     });
 }
 
 const SEEN_CAPACITY: usize = 10_000;
 
-/// Recently forwarded message hashes. delivery_module re-delivers a message
-/// after its own few-minute dedupe window, e.g. on Store catch-up.
+/// Recently forwarded message hashes. `delivery_module` can re-deliver a
+/// message across live and Store history catch-up.
 #[derive(Default)]
 struct SeenMessages {
     hashes: HashSet<String>,
@@ -256,104 +567,7 @@ impl SeenMessages {
     }
 }
 
-/// An early outcome waits for one send's reply, so the queue needs room for what
-/// every module's sends report in that time. delivery_module refuses a send while
-/// 50 are in flight (logos-delivery's `MaxSendsInFlight`) and reports at most two
-/// outcomes for each, `messagePropagated` and then `messageError`. Outcomes never
-/// claimed, other modules' and the late failure of a propagated send, age out.
-const UNCLAIMED_OUTCOMES: usize = 2 * 50;
-
-/// What delivery_module reported for a send.
-enum SendOutcome {
-    /// It reached the network.
-    Propagated,
-    /// delivery_module gave up on it before it propagated, for this reason. A
-    /// mixed send can fail after its exit published it.
-    Failed(String),
-}
-
-impl SendOutcome {
-    /// What the client learns of this module's send of `message_hash` under
-    /// `receipt`.
-    fn report(self, receipt: PublishReceipt, message_hash: &str) -> DeliveryReport {
-        let delivery_info = match self {
-            SendOutcome::Propagated => crate::delivery::delivery_info(message_hash),
-            SendOutcome::Failed(reason) => {
-                tracing::warn!("delivery_module failed a send: {reason}");
-                None
-            }
-        };
-        DeliveryReport {
-            receipt,
-            delivery_info,
-        }
-    }
-}
-
-/// Matches delivery_module's send outcomes to the receipts of this module's
-/// sends, by message hash. An outcome can arrive before the answer that names
-/// its message.
-#[derive(Default)]
-struct SendOutcomes {
-    /// This module's sends, neither propagated nor failed yet.
-    pending: HashMap<String, PublishReceipt>,
-    /// Outcomes of messages not known to be this module's, oldest first.
-    unclaimed: VecDeque<(String, SendOutcome)>,
-}
-
-impl SendOutcomes {
-    /// Record a send delivery_module accepted from this module as
-    /// `message_hash`. Returns its report when its outcome has already arrived.
-    fn accepted(
-        &mut self,
-        message_hash: String,
-        receipt: PublishReceipt,
-    ) -> Option<DeliveryReport> {
-        let Some(at) = self
-            .unclaimed
-            .iter()
-            .position(|(hash, _)| *hash == message_hash)
-        else {
-            self.pending.insert(message_hash, receipt);
-            return None;
-        };
-        let (_, outcome) = self.unclaimed.remove(at)?;
-        Some(outcome.report(receipt, &message_hash))
-    }
-
-    /// Record a message that reached the network. Returns the report for this
-    /// module's send.
-    fn propagated(&mut self, message_hash: String) -> Option<DeliveryReport> {
-        self.settle(message_hash, SendOutcome::Propagated)
-    }
-
-    /// Record a failed message. Returns the report for this module's send that
-    /// had not propagated. delivery_module also fails a message that did, as
-    /// `NotStored` once no store node confirms it, which by then is no longer
-    /// pending.
-    fn failed(&mut self, message_hash: String, reason: String) -> Option<DeliveryReport> {
-        self.settle(message_hash, SendOutcome::Failed(reason))
-    }
-
-    fn settle(&mut self, message_hash: String, outcome: SendOutcome) -> Option<DeliveryReport> {
-        let Some(receipt) = self.pending.remove(&message_hash) else {
-            self.hold(message_hash, outcome);
-            return None;
-        };
-        Some(outcome.report(receipt, &message_hash))
-    }
-
-    fn hold(&mut self, message_hash: String, outcome: SendOutcome) {
-        if self.unclaimed.len() == UNCLAIMED_OUTCOMES {
-            self.unclaimed.pop_front();
-        }
-        self.unclaimed.push_back((message_hash, outcome));
-    }
-}
-
-/// Forward the subscription requests the core made before delivery_module's node
-/// started, once it has. `subscribe` rejects until then; a request made after
-/// goes to delivery_module at once (`SdkPublisher::subscribe`).
+/// Forward queued topic subscriptions once `delivery_module` is running.
 fn forward_subscriptions(subscribe_rx: &Receiver<String>, subscribes: &Subscribes) {
     if !with_display(|d| d.delivery_state.started) {
         return;
@@ -363,16 +577,11 @@ fn forward_subscriptions(subscribe_rx: &Receiver<String>, subscribes: &Subscribe
     }
 }
 
-/// Drain the client's event stream until the client is dropped (the sender
-/// disconnects and the iterator ends). Each event is recorded in the display
-/// history, which re-emits it to consumers over IPC.
+/// Drain the client's event stream until the client is dropped.
 fn run_events(events: Receiver<Event>, subscribes: Subscribes) {
     for event in events {
         match event {
             Event::ConversationStarted { convo_id, class } => {
-                // The core subscribed the conversation's topic before reporting it.
-                // Listing it only once delivery_module has answered means a message
-                // sent after the join reaches this node.
                 subscribes.wait_answered();
                 record_conversation_started(&convo_id, kind_for_class(class));
             }
@@ -382,7 +591,6 @@ fn run_events(events: Receiver<Event>, subscribes: Subscribes) {
                 sender,
                 ..
             } => {
-                // The client delivers only senders their account's log vouches for.
                 record_message_received(
                     &convo_id,
                     &content,
@@ -402,54 +610,15 @@ fn run_events(events: Receiver<Event>, subscribes: Subscribes) {
             Event::InboundError { message } => {
                 tracing::warn!("inbound error: {message}");
             }
-            // `Event` is `#[non_exhaustive]`; ignore variants added upstream.
             _ => {}
         }
     }
 }
 
-/// Map libchat's display class to the module's contract kind: the pairwise
-/// shape (DirectV1) is `direct`, a group is `group`.
 fn kind_for_class(class: ConversationClass) -> ConversationKind {
     match class {
         ConversationClass::Dm => ConversationKind::Direct,
         ConversationClass::Group => ConversationKind::Group,
-    }
-}
-
-fn handle_connection_state(status: &str) {
-    // delivery_module's `connectionStateChanged` carries only a status (its
-    // second field is a timestamp, not a human detail), so detail stays empty.
-    with_display_mut(|d| {
-        if let Some(next) = connection_transition(d.delivery_state.started, status) {
-            set_delivery_state(d, next, "");
-        }
-    });
-}
-
-/// The delivery state to move to for an upstream connectivity `status`, or
-/// `None` to ignore the event. Until this init's bootstrap has `started` the
-/// node, connectivity is ignored: delivery reports `Connected` mid-bootstrap,
-/// ~tens of seconds before the transport can service a call, so readiness is
-/// gated on the start handshake (see `actions::start_delivery_bootstrap`) — not
-/// on this event. After a failed bootstrap it reports a node another consumer
-/// started, which this module never joined. Once started, connectivity drives
-/// online/offline for reconnect handling.
-pub(crate) fn connection_transition(started: bool, status: &str) -> Option<DeliveryStateKind> {
-    if !started {
-        return None;
-    }
-    Some(map_connection_status(status))
-}
-
-/// `Disconnected` means a subscribed shard has no mesh peer, which happens for a
-/// few seconds after a start. Unknown statuses map to `Error`
-/// so a degraded state isn't silently reported as healthy.
-pub(crate) fn map_connection_status(status: &str) -> DeliveryStateKind {
-    match status {
-        "Connected" | "PartiallyConnected" => DeliveryStateKind::Online,
-        "Disconnected" => DeliveryStateKind::Offline,
-        _ => DeliveryStateKind::Error,
     }
 }
 
@@ -458,32 +627,7 @@ mod tests {
     use super::*;
 
     use logos_generic_chat::{DeliveryInfo, DeliveryMsgId};
-
-    #[test]
-    fn forwards_delivery_message_with_source_field() {
-        let payload = b"chat invite";
-        let event = EventData::new(
-            "messageReceived",
-            serde_json::json!([
-                "0x0a0b",
-                "/logos-chat/1/alice/proto",
-                logos_rust_sdk::bytes::encode(payload),
-                "live",
-                42,
-            ]),
-        );
-        let (tx, rx) = crossbeam_channel::unbounded();
-
-        forward_message(&event, &tx, &mut SeenMessages::default());
-
-        let inbound = rx.try_recv().unwrap();
-        assert_eq!(inbound.data, payload);
-        assert_eq!(inbound.delivery_info, Some(info(&[0x0a, 0x0b])));
-    }
-
-    fn receipt(n: u8) -> PublishReceipt {
-        PublishReceipt::from(vec![n])
-    }
+    use logos_sdk::typed::{BoundedBytes, BoundedText};
 
     fn info(bytes: &[u8]) -> DeliveryInfo {
         DeliveryInfo {
@@ -491,97 +635,68 @@ mod tests {
         }
     }
 
-    /// The receipt a report is under and the delivery id it names.
-    fn names(report: Option<DeliveryReport>) -> Option<(PublishReceipt, Option<DeliveryInfo>)> {
-        report.map(|r| (r.receipt, r.delivery_info))
-    }
-
-    #[test]
-    fn a_propagated_send_reports_its_message_hash() {
-        let mut outcomes = SendOutcomes::default();
-        assert!(outcomes.accepted("0x0a".into(), receipt(1)).is_none());
-
-        assert_eq!(
-            names(outcomes.propagated("0x0a".into())),
-            Some((receipt(1), Some(info(&[0x0a]))))
-        );
-        assert!(outcomes
-            .failed("0x0a".into(), "NotStored: no store confirmation".into())
-            .is_none());
-    }
-
-    #[test]
-    fn a_failed_send_reports_no_delivery_id() {
-        let mut outcomes = SendOutcomes::default();
-        assert!(outcomes.accepted("0x0a".into(), receipt(1)).is_none());
-
-        assert_eq!(
-            names(outcomes.failed("0x0a".into(), "NotPropagated: no peers".into())),
-            Some((receipt(1), None))
-        );
-        assert!(outcomes
-            .failed("0x0a".into(), "NotPropagated: no peers".into())
-            .is_none());
-    }
-
-    /// delivery_module emits its send events to every subscriber, whoever sent.
-    #[test]
-    fn another_modules_send_reports_nothing() {
-        let mut outcomes = SendOutcomes::default();
-        assert!(outcomes.accepted("0x0a".into(), receipt(1)).is_none());
-
-        assert!(outcomes.propagated("0x0b".into()).is_none());
-        assert!(outcomes
-            .failed("0x0b".into(), "NotPropagated: no peers".into())
-            .is_none());
-    }
-
-    #[test]
-    fn an_outcome_that_arrives_before_its_message_hash_is_kept_for_it() {
-        let mut outcomes = SendOutcomes::default();
-        assert!(outcomes.propagated("0x0a".into()).is_none());
-        assert!(outcomes
-            .failed("0x0b".into(), "NotPropagated: no peers".into())
-            .is_none());
-
-        assert_eq!(
-            names(outcomes.accepted("0x0b".into(), receipt(2))),
-            Some((receipt(2), None))
-        );
-        assert_eq!(
-            names(outcomes.accepted("0x0a".into(), receipt(1))),
-            Some((receipt(1), Some(info(&[0x0a]))))
-        );
-    }
-
-    /// Propagation precedes a failure for want of store confirmation, so the
-    /// earlier outcome is the one a late message hash takes.
-    #[test]
-    fn a_late_message_hash_takes_its_first_outcome() {
-        let mut outcomes = SendOutcomes::default();
-        assert!(outcomes.propagated("0x0a".into()).is_none());
-        assert!(outcomes
-            .failed("0x0a".into(), "NotStored: no store confirmation".into())
-            .is_none());
-
-        assert_eq!(
-            names(outcomes.accepted("0x0a".into(), receipt(1))),
-            Some((receipt(1), Some(info(&[0x0a]))))
-        );
-    }
-
-    #[test]
-    fn the_oldest_unclaimed_outcome_is_forgotten_at_capacity() {
-        let mut outcomes = SendOutcomes::default();
-        for i in 0..=UNCLAIMED_OUTCOMES {
-            assert!(outcomes.failed(i.to_string(), "no peers".into()).is_none());
+    fn received_event(
+        hash: &str,
+        topic: &str,
+        payload: &[u8],
+        source: dt::MessageSource,
+    ) -> dt::MessageReceivedEvent {
+        dt::MessageReceivedEvent {
+            content_topic: dt::ContentTopic(BoundedText::new(topic).unwrap()),
+            message_hash: dt::MessageHash(BoundedText::new(hash).unwrap()),
+            payload: BoundedBytes::new(payload.to_vec()).unwrap(),
+            source,
+            timestamp_ns: 42_000_000,
         }
+    }
 
-        assert!(outcomes.accepted("0".into(), receipt(0)).is_none());
-        assert_eq!(
-            names(outcomes.accepted("1".into(), receipt(1))),
-            Some((receipt(1), None))
+    #[test]
+    fn forwards_chat_topic_message_and_ignores_other_topics() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut seen = SeenMessages::default();
+
+        forward_message(
+            received_event("0x0a0b", "/other-app/1/x/proto", b"ignore", dt::MessageSource::Live),
+            &tx,
+            &mut seen,
         );
+        assert!(rx.try_recv().is_err());
+
+        forward_message(
+            received_event(
+                "0x0a0b",
+                "/logos-chat/1/alice/proto",
+                b"chat invite",
+                dt::MessageSource::Live,
+            ),
+            &tx,
+            &mut seen,
+        );
+
+        let inbound = rx.try_recv().unwrap();
+        assert_eq!(inbound.data, b"chat invite");
+        assert_eq!(inbound.delivery_info, Some(info(&[0x0a, 0x0b])));
+    }
+
+    #[test]
+    fn history_and_live_copies_of_same_hash_forward_once() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut seen = SeenMessages::default();
+
+        forward_message(
+            received_event("0x0a0b", "/logos-chat/1/alice/proto", b"hi", dt::MessageSource::History),
+            &tx,
+            &mut seen,
+        );
+        forward_message(
+            received_event("0x0a0b", "/logos-chat/1/alice/proto", b"hi", dt::MessageSource::Live),
+            &tx,
+            &mut seen,
+        );
+
+        let inbound = rx.try_recv().unwrap();
+        assert_eq!(inbound.data, b"hi");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -591,40 +706,6 @@ mod tests {
         assert!(seen.first_sighting("0xa"));
         assert!(seen.first_sighting("0xb"));
         assert!(!seen.first_sighting("0xa"));
-    }
-
-    fn fetched(hash: &str) -> MessageReceivedEvent {
-        MessageReceivedEvent {
-            message_hash: hash.into(),
-            content_topic: "/logos-chat/1/alice/proto".into(),
-            payload: b"hi".to_vec(),
-            source: "fetch".into(),
-            timestamp: 42,
-        }
-    }
-
-    #[test]
-    fn a_fetched_message_reaches_the_client_once() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut seen = SeenMessages::default();
-
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
-
-        let inbound = rx.try_recv().unwrap();
-        assert_eq!(inbound.data, b"hi");
-        assert_eq!(inbound.delivery_info, Some(info(&[0x0a, 0x0b])));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_live_copy_after_a_fetch_is_a_repeat() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut seen = SeenMessages::default();
-
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
-
-        assert!(!seen.first_sighting("0x0a0b"));
     }
 
     #[test]
@@ -640,48 +721,45 @@ mod tests {
     }
 
     #[test]
-    fn connection_status_maps_each_upstream_variant() {
+    fn connectivity_status_maps_each_cddl_variant() {
         assert_eq!(
-            map_connection_status("Connected"),
+            map_connectivity_status(&dt::ConnectivityStatus::Connected),
             DeliveryStateKind::Online
         );
         assert_eq!(
-            map_connection_status("PartiallyConnected"),
+            map_connectivity_status(&dt::ConnectivityStatus::PartiallyConnected),
             DeliveryStateKind::Online
         );
         assert_eq!(
-            map_connection_status("Disconnected"),
+            map_connectivity_status(&dt::ConnectivityStatus::Disconnected),
             DeliveryStateKind::Offline
         );
     }
 
     #[test]
-    fn connection_status_unknown_maps_to_error() {
-        assert_eq!(map_connection_status(""), DeliveryStateKind::Error);
-        assert_eq!(
-            map_connection_status("Reconnecting"),
-            DeliveryStateKind::Error
-        );
-    }
-
-    #[test]
     fn connectivity_ignored_until_started() {
-        // Pre-startup, `Connected` fires mid-bootstrap and must NOT promote to
-        // Online — readiness is gated on the start handshake. After a failed
-        // bootstrap it is another consumer's node, and must not either.
-        assert_eq!(connection_transition(false, "Connected"), None);
-        assert_eq!(connection_transition(false, "Disconnected"), None);
+        assert_eq!(
+            connection_transition(false, &dt::ConnectivityStatus::Connected),
+            None
+        );
+        assert_eq!(
+            connection_transition(false, &dt::ConnectivityStatus::Disconnected),
+            None
+        );
     }
 
     #[test]
     fn connectivity_drives_state_once_started() {
-        // After startup, connectivity drives online/offline for reconnect.
         assert_eq!(
-            connection_transition(true, "Disconnected"),
+            connection_transition(true, &dt::ConnectivityStatus::Disconnected),
             Some(DeliveryStateKind::Offline)
         );
         assert_eq!(
-            connection_transition(true, "Connected"),
+            connection_transition(true, &dt::ConnectivityStatus::Connected),
+            Some(DeliveryStateKind::Online)
+        );
+        assert_eq!(
+            connection_transition(true, &dt::ConnectivityStatus::PartiallyConnected),
             Some(DeliveryStateKind::Online)
         );
     }

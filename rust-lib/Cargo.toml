@@ -4,7 +4,7 @@ version  = "0.4.0"
 edition  = "2021"
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["cdylib"]
 
 # Standalone crate. The empty table keeps cargo from adopting a workspace it
 # finds in a parent directory. resolver = "3" matches libchat's workspace (its
@@ -46,11 +46,9 @@ rusqlite       = { version = "0.42", features = ["bundled-sqlcipher-vendored-ope
 # The client hands back a `Receiver<Event>` and drains its `Transport`'s
 # receivers, so the module's plumbing speaks the same channel type.
 crossbeam-channel = "0.5"
-# The runtime SDK, staged by the module builder (codegen.rust) at this path
-# from the same logos-rust-sdk rev its generator came from, so the generated
-# scaffold and the linked SDK never skew. The path is absent in a standalone
-# checkout; build via `nix build .#chat_module`.
-logos-rust-sdk = { path = "../logos-rust-sdk-src" }
+# The native Logos Core Rust SDK (logos-sdk-rust), staged at `../logos-sdk-rust`
+# during Nix builds and local development.
+logos-sdk      = { path = "../logos-sdk-rust/crates/logos-sdk" }
 serde          = { version = "1", features = ["derive"] }
 serde_json     = "1"
 thiserror      = "2"
@@ -68,9 +66,6 @@ chrono         = { version = "0.4", default-features = false, features = ["clock
 # Reads delivery_module's 0x-hex message hashes as the delivery ids libchat
 # keeps. Already in the graph, so declaring it builds nothing new.
 hex            = "0.4"
-# Reads the base64 payloads of the messages a Store node returns. Already in the
-# graph, so declaring it builds nothing new.
-base64         = "0.22"
 
 # libchat's `crypto` crate is written for the xeddsa 1.0 API. Cargo's
 # default SemVer resolution would pick 1.1.0 (released since), whose

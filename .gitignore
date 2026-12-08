@@ -3,8 +3,8 @@ result
 result-*
 .direnv/
 /include/chat_module.h
-# Builder-staged at build time (codegen.rust): the logos-rust-sdk source tree
-# and the generated module-impl scaffold. Neither is committed.
+# Staged SDK source tree for local cargo builds (not committed).
 /logos-rust-sdk-src/
+/logos-sdk-rust
 /rust-lib/generated/
 .venv

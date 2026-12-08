@@ -1,0 +1,29 @@
+/* chat_module.map: rendered by logos-sdk-gen. Do not edit. */
+{
+  global:
+    logos_chat_module_MODULE_name;
+    logos_chat_module_MODULE_init;
+    logos_chat_module_MODULE_destroy;
+    logos_chat_module_MODULE_call_surface;
+    logos_chat_module_MODULE_free;
+    logos_chat_module_MODULE_dispatch;
+    logos_chat_module_CALL_chat_Add_group_members;
+    logos_chat_module_CALL_chat_Create_conversation;
+    logos_chat_module_CALL_chat_Create_group_conversation;
+    logos_chat_module_CALL_chat_Delete_conversation;
+    logos_chat_module_CALL_chat_Get_address;
+    logos_chat_module_CALL_chat_Get_debug_data;
+    logos_chat_module_CALL_chat_Get_display_name;
+    logos_chat_module_CALL_chat_Get_log_path;
+    logos_chat_module_CALL_chat_Get_messages;
+    logos_chat_module_CALL_chat_Health;
+    logos_chat_module_CALL_chat_Init;
+    logos_chat_module_CALL_chat_List_conversations;
+    logos_chat_module_CALL_chat_List_group_members;
+    logos_chat_module_CALL_chat_Send_message;
+    logos_chat_module_CALL_chat_Set_conversation_nickname;
+    logos_chat_module_CALL_chat_Set_display_name;
+    logos_chat_module_CALL_chat_Shutdown;
+    logos_chat_module_CALL_chat_Status;
+  local: *;
+};

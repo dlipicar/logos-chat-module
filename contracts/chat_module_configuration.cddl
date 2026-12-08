@@ -1,0 +1,9 @@
+; chat_module startup configuration schema.
+; All fields are optional so an empty CBOR map `{}` is always valid.
+
+chat.configuration = {
+  ? delivery_preset: tstr .size (1..128),
+  ? contact_registry_url: tstr .size (1..512),
+  ? log_level: tstr .size (1..32),
+  ? auto_init: bool,
+}

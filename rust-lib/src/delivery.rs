@@ -1,28 +1,34 @@
-//! `Transport` impl bridging the client's delivery boundary to delivery_module.
+//! `Transport` impl bridging the client's delivery boundary to `delivery_module`
+//! v1 over `logos-sdk-rust`.
 //!
-//! `publish` forwards each outbound envelope to delivery_module; `subscribe` sends
-//! the core's interest in a delivery address to delivery_module, queued until the
-//! node has started (see `inbound.rs`); `inbound` hands the client the channel the
-//! module feeds with received payloads, and `delivery_reports` the one it feeds
-//! with the ids of published payloads. `fetch_messages` looks payloads up by hash
-//! on the Store nodes delivery_module names, and hands what it finds to the bridge.
+//! `publish` forwards each outbound envelope to `delivery_module.send` with a
+//! unique 16-byte correlation token; `subscribe` sends the core's interest in a
+//! delivery address to `delivery_module.subscribe`, queued until the delivery
+//! node is `Running` (see `inbound.rs`); `inbound` hands the client the channel
+//! fed from `delivery.message_received_event`; and `delivery_reports` hands it
+//! the channel fed from `delivery.message_propagated_event`,
+//! `delivery.message_sent_event`, and `delivery.message_error_event`.
+//!
+//! `fetch_messages` is a no-op returning `Ok(())` because `delivery_module` v1
+//! does not expose a `store_query` method (recovered history arrives via
+//! `message_received_event` with `source: History`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use crossbeam_channel::{Receiver, Sender};
 use logos_generic_chat::{
     AddressedEnvelope, DeliveryInfo, DeliveryMsgId, DeliveryReport, DeliveryService,
     InboundPayload, PublishReceipt, PublishedId, Transport,
 };
-use logos_rust_sdk::LogosError;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use logos_sdk::consumer::PreparedCall;
+use logos_sdk::typed::{BoundedBytes, BoundedText};
 
-use crate::delivery_module::MessageReceivedEvent;
+use crate::generated::delivery_module_client::Client as DeliveryClient;
+use crate::generated::delivery_module_types::delivery as dt;
 
 /// The single home for chat's content-topic scheme. Both the outbound topic
 /// ([`content_topic_for`]) and the inbound prefix filter (`inbound.rs`) derive
@@ -33,32 +39,7 @@ pub(crate) fn content_topic_for(delivery_address: &str) -> String {
     format!("{TOPIC_PREFIX}{delivery_address}/proto")
 }
 
-/// A delivery_module `result` as delivery_module decided it: the returned value
-/// on success, its reason otherwise.
-///
-/// The generated client's `Ok` says only that the call arrived; delivery_module's
-/// own verdict is the `{success, value, error}` envelope it carries.
-///
-/// TODO: drop once the generated client maps a failed `result` to `Err`
-/// (logos-co/logos-rust-sdk#63).
-pub(crate) fn delivery_outcome(res: Result<Value, LogosError>) -> Result<Value, String> {
-    let mut envelope = res.map_err(|e| e.to_string())?;
-    match envelope.get("success").and_then(Value::as_bool) {
-        Some(true) => Ok(envelope
-            .get_mut("value")
-            .map(Value::take)
-            .unwrap_or_default()),
-        Some(false) => Err(envelope
-            .get("error")
-            .and_then(Value::as_str)
-            .filter(|reason| !reason.is_empty())
-            .unwrap_or("no reason given")
-            .to_owned()),
-        None => Err(format!("not a result envelope: {envelope}")),
-    }
-}
-
-/// The delivery id of the payload delivery_module's 0x-hex `message_hash`
+/// The delivery id of the payload `delivery_module`'s 0x-hex `message_hash`
 /// names: the hash's bytes, as libchat's own delivery adapter reads it, so the
 /// ids agree across clients.
 pub(crate) fn delivery_info(message_hash: &str) -> Option<DeliveryInfo> {
@@ -73,16 +54,296 @@ pub(crate) fn delivery_info(message_hash: &str) -> Option<DeliveryInfo> {
     })
 }
 
+/// Formats a `delivery.failure` for logs.
+pub(crate) fn format_delivery_failure(f: &dt::Failure) -> String {
+    match &f.detail {
+        Some(detail) => format!("{:?}: {}", f.code, detail.as_str()),
+        None => format!("{:?}", f.code),
+    }
+}
+
+/// Generates a per-process 64-bit seed used as the high half of 16-byte
+/// `delivery.correlation` tokens so concurrent modules/restarts never collide.
+fn process_correlation_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    // SplitMix64 finalizer to spread low entropy across all 64 bits.
+    let mut z = nanos ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Builds a unique 16-byte correlation token from a process seed and sequence
+/// number.
+pub(crate) fn make_correlation_token(seed: u64, seq: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&seed.to_be_bytes());
+    out[8..].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
+// ── Shared delivery client handle + PreparedCall tracking ───────────────────
+
+struct DeliveryClientInner {
+    client: Mutex<Option<DeliveryClient>>,
+    in_flight: Mutex<HashMap<u64, Arc<PreparedCall>>>,
+    next_call_id: AtomicU64,
+}
+
+/// Thread-safe handle to the active `delivery_module` consumer client plus all
+/// in-flight `PreparedCall` handles (kept alive until completion or shutdown so
+/// dropping never cancels an in-flight call).
+#[derive(Clone)]
+pub(crate) struct DeliveryClientHandle(Arc<DeliveryClientInner>);
+
+impl Default for DeliveryClientHandle {
+    fn default() -> Self {
+        Self(Arc::new(DeliveryClientInner {
+            client: Mutex::new(None),
+            in_flight: Mutex::new(HashMap::new()),
+            next_call_id: AtomicU64::new(1),
+        }))
+    }
+}
+
+impl fmt::Debug for DeliveryClientHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliveryClientHandle").finish()
+    }
+}
+
+impl DeliveryClientHandle {
+    pub(crate) fn set_client(&self, client: DeliveryClient) {
+        *self.0.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
+    }
+
+    pub(crate) fn get_client(&self) -> Option<DeliveryClient> {
+        self.0
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Detaches the client and releases all in-flight prepared calls (outside
+    /// any lock).
+    pub(crate) fn clear(&self) {
+        let old_client = self
+            .0
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let calls: Vec<Arc<PreparedCall>> = {
+            let mut g = self.0.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain().map(|(_, c)| c).collect()
+        };
+        drop(calls);
+        drop(old_client);
+    }
+
+    fn alloc_call_id(&self) -> u64 {
+        self.0.next_call_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn finish_call(&self, call_id: u64) {
+        let removed = self
+            .0
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&call_id);
+        // Drop outside the mutex so Case-1 handoff never runs while holding it.
+        drop(removed);
+    }
+
+    fn submit_tracked(&self, call_id: u64, prepared: PreparedCall) {
+        let call = Arc::new(prepared);
+        {
+            let mut g = self.0.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(call_id, Arc::clone(&call));
+        }
+        call.submit();
+    }
+}
+
+// ── Send correlation & outcome matching ──────────────────────────────────────
+
+/// Maximum unclaimed late-arriving request_id outcomes kept when correlation
+/// bytes were evicted by `delivery_module`.
+const UNCLAIMED_OUTCOMES: usize = 2 * 50;
+
+#[derive(Debug, Clone)]
+enum SendOutcome {
+    Delivered(String),
+    Failed(String),
+}
+
+impl SendOutcome {
+    fn report(self, receipt: PublishReceipt) -> DeliveryReport {
+        let delivery_info = match self {
+            SendOutcome::Delivered(message_hash) => delivery_info(&message_hash),
+            SendOutcome::Failed(reason) => {
+                tracing::warn!("delivery_module failed a send: {reason}");
+                None
+            }
+        };
+        DeliveryReport {
+            receipt,
+            delivery_info,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SendOutcomesInner {
+    /// Active sends keyed by their 16-byte correlation token.
+    by_corr: HashMap<[u8; 16], PublishReceipt>,
+    /// Secondary index: `request_id` -> correlation token (for events whose
+    /// correlation bytes were evicted by `delivery_module`).
+    req_to_corr: HashMap<String, [u8; 16]>,
+    /// Reverse index for cleanup when settled by correlation.
+    corr_to_req: HashMap<[u8; 16], String>,
+    /// Unclaimed outcomes keyed by `request_id` when correlation is empty and
+    /// the event arrived before `send`'s `request_id` response.
+    unclaimed_by_req: VecDeque<(String, SendOutcome)>,
+}
+
+/// Correlates `delivery_module` send responses and send events
+/// (`message_propagated_event`, `message_sent_event`, `message_error_event`)
+/// back to libchat `PublishReceipt`s using 16-byte correlation tokens (with
+/// `request_id` fallback).
+#[derive(Clone, Default)]
+pub(crate) struct SendOutcomes(Arc<Mutex<SendOutcomesInner>>);
+
+impl fmt::Debug for SendOutcomes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendOutcomes").finish()
+    }
+}
+
+impl SendOutcomes {
+    /// Register a send BEFORE submitting `delivery.send`, so even an event
+    /// that races ahead of `send`'s response correlates immediately.
+    pub(crate) fn register(&self, corr: [u8; 16], receipt: PublishReceipt) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_corr.insert(corr, receipt);
+    }
+
+    /// Record the `request_id` returned by `delivery.send`. If an empty-
+    /// correlation outcome for that `request_id` already arrived, settles it.
+    pub(crate) fn record_request_id(
+        &self,
+        corr: [u8; 16],
+        request_id: String,
+    ) -> Option<DeliveryReport> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.by_corr.contains_key(&corr) {
+            // Already settled via correlation before send response arrived.
+            return None;
+        }
+        if let Some(pos) = g
+            .unclaimed_by_req
+            .iter()
+            .position(|(rid, _)| *rid == request_id)
+        {
+            let (_, outcome) = g.unclaimed_by_req.remove(pos)?;
+            let receipt = g.by_corr.remove(&corr)?;
+            return Some(outcome.report(receipt));
+        }
+        g.req_to_corr.insert(request_id.clone(), corr);
+        g.corr_to_req.insert(corr, request_id);
+        None
+    }
+
+    /// Settle a send that `delivery.send` refused immediately (or failed at the
+    /// transport layer).
+    pub(crate) fn fail_send(&self, corr: [u8; 16], reason: &str) -> Option<DeliveryReport> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let receipt = g.by_corr.remove(&corr)?;
+        if let Some(rid) = g.corr_to_req.remove(&corr) {
+            g.req_to_corr.remove(&rid);
+        }
+        tracing::error!("delivery_module.send failed: {reason}");
+        Some(DeliveryReport {
+            receipt,
+            delivery_info: None,
+        })
+    }
+
+    /// Handle `delivery.message_propagated_event` or `delivery.message_sent_event`.
+    pub(crate) fn delivered(
+        &self,
+        correlation: &[u8],
+        request_id: &str,
+        message_hash: &str,
+    ) -> Option<DeliveryReport> {
+        self.settle_event(
+            correlation,
+            request_id,
+            SendOutcome::Delivered(message_hash.to_owned()),
+        )
+    }
+
+    /// Handle `delivery.message_error_event`.
+    pub(crate) fn failed(
+        &self,
+        correlation: &[u8],
+        request_id: &str,
+        reason: String,
+    ) -> Option<DeliveryReport> {
+        self.settle_event(correlation, request_id, SendOutcome::Failed(reason))
+    }
+
+    fn settle_event(
+        &self,
+        correlation: &[u8],
+        request_id: &str,
+        outcome: SendOutcome,
+    ) -> Option<DeliveryReport> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(corr) = <[u8; 16]>::try_from(correlation) {
+            if let Some(receipt) = g.by_corr.remove(&corr) {
+                if let Some(rid) = g.corr_to_req.remove(&corr) {
+                    g.req_to_corr.remove(&rid);
+                }
+                return Some(outcome.report(receipt));
+            }
+            // Non-empty correlation did not match any pending send of ours
+            // (either another consumer's send or already settled).
+            return None;
+        }
+        // Empty (or non-16-byte) correlation: try request_id fallback.
+        if !request_id.is_empty() {
+            if let Some(corr) = g.req_to_corr.remove(request_id) {
+                g.corr_to_req.remove(&corr);
+                if let Some(receipt) = g.by_corr.remove(&corr) {
+                    return Some(outcome.report(receipt));
+                }
+            } else if correlation.is_empty() {
+                if g.unclaimed_by_req.len() == UNCLAIMED_OUTCOMES {
+                    g.unclaimed_by_req.pop_front();
+                }
+                g.unclaimed_by_req
+                    .push_back((request_id.to_owned(), outcome));
+            }
+        }
+        None
+    }
+}
+
+// ── Transport & Publisher ────────────────────────────────────────────────────
+
 /// Carries each direction of the client's delivery boundary: the outbound
 /// [`SdkPublisher`], plus the inbound payload stream and the delivery reports
 /// the client's worker drains.
 #[derive(Debug)]
 pub(crate) struct SdkDelivery {
-    /// Handed to the client once via [`Transport::inbound`]. The module feeds the
-    /// matching sender from delivery_module's `messageReceived` events.
     inbound_rx: Option<Receiver<InboundPayload>>,
-    /// Handed to the client once via [`Transport::delivery_reports`]. The module
-    /// feeds the matching sender from what delivery_module reports of each send.
     reports_rx: Option<Receiver<DeliveryReport>>,
     publisher: SdkPublisher,
 }
@@ -100,8 +361,6 @@ impl SdkDelivery {
         }
     }
 
-    /// A handle on the outbound half alone, for a consumer that publishes over
-    /// the same delivery node but never reads the inbound stream.
     pub(crate) fn publisher(&self) -> SdkPublisher {
         self.publisher.clone()
     }
@@ -146,20 +405,12 @@ impl Transport for SdkDelivery {
 /// publishes holds its own handle without a second claim on the inbound stream.
 #[derive(Clone, Debug)]
 pub(crate) struct SdkPublisher {
-    /// Subscription requests the core makes before the node has started, drained
-    /// by the inbound worker once it has.
     subscribe_tx: Sender<String>,
-    /// The subscriptions sent to delivery_module, until it answers them.
     subscribes: Subscribes,
-    /// The message hash delivery_module returned for each send, with the receipt
-    /// `publish` returned for it, for the inbound worker to match against what
-    /// delivery_module reports of the send later.
-    accepted_tx: Sender<(String, PublishReceipt)>,
-    /// Where a send delivery_module refused is reported.
+    delivery: DeliveryClientHandle,
+    outcomes: SendOutcomes,
     reports_tx: Sender<DeliveryReport>,
-    /// Where the messages a fetch finds go, for the bridge to forward.
-    fetched_tx: Sender<MessageReceivedEvent>,
-    /// Numbers the receipts `publish` returns.
+    corr_seed: u64,
     sends: Arc<AtomicU64>,
 }
 
@@ -167,27 +418,37 @@ impl SdkPublisher {
     pub(crate) fn new(
         subscribe_tx: Sender<String>,
         subscribes: Subscribes,
-        accepted_tx: Sender<(String, PublishReceipt)>,
+        delivery: DeliveryClientHandle,
+        outcomes: SendOutcomes,
         reports_tx: Sender<DeliveryReport>,
-        fetched_tx: Sender<MessageReceivedEvent>,
     ) -> Self {
         Self {
             subscribe_tx,
             subscribes,
-            accepted_tx,
+            delivery,
+            outcomes,
             reports_tx,
-            fetched_tx,
+            corr_seed: process_correlation_seed(),
             sends: Arc::default(),
         }
     }
 }
 
-/// The subscriptions sent to delivery_module that it has not answered yet. The
-/// event consumer lists a conversation the core reports started only once this
-/// is empty (`inbound::run_events`), so the conversation's topic is live by
-/// then.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Subscribes(Arc<(Mutex<SubscribesState>, Condvar)>);
+/// The subscriptions sent to `delivery_module` that it has not answered yet.
+/// The event consumer lists a conversation the core reports started only once
+/// this is empty (`inbound::run_events`), so the conversation's topic is live
+/// by then.
+#[derive(Clone, Debug)]
+pub(crate) struct Subscribes {
+    state: Arc<(Mutex<SubscribesState>, Condvar)>,
+    delivery: DeliveryClientHandle,
+}
+
+impl Default for Subscribes {
+    fn default() -> Self {
+        Self::new(DeliveryClientHandle::default())
+    }
+}
 
 #[derive(Debug, Default)]
 struct SubscribesState {
@@ -196,24 +457,65 @@ struct SubscribesState {
 }
 
 impl Subscribes {
-    /// Subscribes `topic` with delivery_module, counted until it answers.
-    pub(crate) fn send(&self, topic: &str) {
-        self.sent();
-        let subscribes = self.clone();
-        crate::modules()
-            .delivery_module
-            .subscribe_async(topic, move |res| {
-                if let Err(e) = delivery_outcome(res) {
-                    tracing::error!("delivery_module.subscribe failed: {e}");
-                }
-                subscribes.answered();
-            });
+    pub(crate) fn new(delivery: DeliveryClientHandle) -> Self {
+        Self {
+            state: Arc::new((Mutex::new(SubscribesState::default()), Condvar::new())),
+            delivery,
+        }
     }
 
-    /// Returns once delivery_module has answered every subscription sent so far,
-    /// or once [`Self::close`] is called.
+    /// Subscribes `topic` with `delivery_module`, counted until it answers.
+    pub(crate) fn send(&self, topic: &str) {
+        let Ok(content_topic) = BoundedText::<1, 512>::new(topic).map(dt::ContentTopic) else {
+            tracing::error!("delivery_module.subscribe: invalid content topic {topic:?}");
+            return;
+        };
+        let Some(client) = self.delivery.get_client() else {
+            tracing::warn!("delivery_module.subscribe({topic}): no active delivery client");
+            return;
+        };
+
+        self.sent();
+        let subscribes = self.clone();
+        let handle = self.delivery.clone();
+        let call_id = handle.alloc_call_id();
+        let topic_owned = topic.to_owned();
+        let req = dt::SubscribeRequest { content_topic };
+
+        match client.prepare_subscribe(&req, None, move |res| {
+            match res {
+                Ok(dt::SubscribeResponse::Map(_)) => {}
+                Ok(dt::SubscribeResponse::MapFailure(f)) => {
+                    tracing::error!(
+                        "delivery_module.subscribe({topic_owned}) failed: {}",
+                        format_delivery_failure(&f.failure)
+                    );
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "delivery_module.subscribe({topic_owned}) error: {}",
+                        crate::logos_module::format_sdk_failure(&e)
+                    );
+                }
+            }
+            subscribes.answered();
+            handle.finish_call(call_id);
+        }) {
+            Ok(prepared) => self.delivery.submit_tracked(call_id, prepared),
+            Err(e) => {
+                tracing::error!(
+                    "delivery_module.subscribe({topic}) prepare failed: {}",
+                    crate::logos_module::format_sdk_failure(&e)
+                );
+                self.answered();
+            }
+        }
+    }
+
+    /// Returns once `delivery_module` has answered every subscription sent so
+    /// far, or once [`Self::close`] is called.
     pub(crate) fn wait_answered(&self) {
-        let (state, changed) = &*self.0;
+        let (state, changed) = &*self.state;
         let state = state.lock().unwrap_or_else(|e| e.into_inner());
         let _state = changed
             .wait_while(state, |s| s.unanswered > 0 && !s.closed)
@@ -221,7 +523,7 @@ impl Subscribes {
     }
 
     /// Ends every wait for good. Shutdown calls it before joining the event
-    /// consumer: delivery_module answers on the thread shutdown blocks.
+    /// consumer.
     pub(crate) fn close(&self) {
         self.update(|s| s.closed = true);
     }
@@ -235,7 +537,7 @@ impl Subscribes {
     }
 
     fn update(&self, change: impl FnOnce(&mut SubscribesState)) {
-        let (state, changed) = &*self.0;
+        let (state, changed) = &*self.state;
         change(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
         changed.notify_all();
     }
@@ -245,216 +547,97 @@ impl DeliveryService for SdkPublisher {
     type Error = String;
 
     fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, String> {
-        // Topic derived from the recipient's delivery address; send_async base64url-
-        // encodes the envelope onto the lp_* wire.
         let topic = content_topic_for(&envelope.delivery_address);
-        // Fire-and-forget: the synchronous `send` would block the dispatch thread on
-        // delivery's accept handshake, so hand off async and return a receipt. What
-        // becomes of the payload is reported under it: its id once delivery_module
-        // reports the message hash the callback receives as propagated, or none
-        // when the send fails.
-        let receipt = PublishReceipt::from(
-            self.sends
-                .fetch_add(1, Ordering::Relaxed)
-                .to_be_bytes()
-                .to_vec(),
-        );
-        let accepted_tx = self.accepted_tx.clone();
-        let reports_tx = self.reports_tx.clone();
-        let sent = receipt.clone();
-        crate::modules()
-            .delivery_module
-            .send_async(&topic, &envelope.data, move |res| {
-                match delivery_outcome(res) {
-                    Ok(Value::String(message_hash)) => {
-                        if accepted_tx.send((message_hash, sent.clone())).is_ok() {
-                            return;
-                        }
-                        // The bridge has stopped, so nothing else will report the send.
-                        tracing::warn!("delivery_module accepted a send nothing will report");
-                    }
-                    Ok(other) => {
-                        tracing::error!("delivery_module.send returned no message hash: {other}")
-                    }
-                    Err(e) => tracing::error!("delivery_module.send failed: {e}"),
-                }
-                // The receiver is the client's worker; if it has gone away the client is
-                // being dropped, so a failed send is benign.
-                let _ = reports_tx.send(DeliveryReport {
-                    receipt: sent,
-                    delivery_info: None,
-                });
+        let content_topic = BoundedText::<1, 512>::new(&topic)
+            .map(dt::ContentTopic)
+            .map_err(|_| format!("invalid content topic: {topic}"))?;
+        let payload = BoundedBytes::<0, 1048576>::new(envelope.data)
+            .map_err(|_| "payload exceeds 1 MiB delivery_module limit".to_owned())?;
+
+        let seq = self.sends.fetch_add(1, Ordering::Relaxed);
+        let corr = make_correlation_token(self.corr_seed, seq);
+        let receipt = PublishReceipt::from(corr.to_vec());
+
+        let Some(client) = self.delivery.get_client() else {
+            tracing::warn!("delivery_module.send: no active delivery route yet");
+            let _ = self.reports_tx.send(DeliveryReport {
+                receipt: receipt.clone(),
+                delivery_info: None,
             });
+            return Ok(PublishedId::Pending(receipt));
+        };
+
+        let correlation = BoundedBytes::<0, 32>::new(corr.to_vec())
+            .map(dt::Correlation)
+            .expect("16 bytes fits 0..=32");
+        let req = dt::SendRequest {
+            content_topic,
+            payload,
+            correlation: Some(correlation),
+            ephemeral: None,
+        };
+
+        // Register BEFORE submitting so events racing ahead of send's response
+        // still correlate cleanly.
+        self.outcomes.register(corr, receipt.clone());
+
+        let outcomes = self.outcomes.clone();
+        let reports_tx = self.reports_tx.clone();
+        let handle = self.delivery.clone();
+        let call_id = handle.alloc_call_id();
+
+        match client.prepare_send(&req, None, move |res| {
+            let report = match res {
+                Ok(dt::SendResponse::MapRequestId(ok)) => {
+                    outcomes.record_request_id(corr, ok.request_id.0.into_string())
+                }
+                Ok(dt::SendResponse::MapFailure(f)) => {
+                    outcomes.fail_send(corr, &format_delivery_failure(&f.failure))
+                }
+                Err(e) => outcomes.fail_send(corr, &crate::logos_module::format_sdk_failure(&e)),
+            };
+            if let Some(report) = report {
+                let _ = reports_tx.send(report);
+            }
+            handle.finish_call(call_id);
+        }) {
+            Ok(prepared) => self.delivery.submit_tracked(call_id, prepared),
+            Err(e) => {
+                if let Some(report) =
+                    self.outcomes
+                        .fail_send(corr, &crate::logos_module::format_sdk_failure(&e))
+                {
+                    let _ = self.reports_tx.send(report);
+                }
+            }
+        }
+
         Ok(PublishedId::Pending(receipt))
     }
 
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), String> {
         let topic = content_topic_for(delivery_address);
-        // delivery_module refuses a subscribe until its node has started, and the
-        // core subscribes its inbound addresses at construction, before the node
-        // exists. Those wait for the inbound worker (`inbound::forward_subscriptions`).
+        // Queue subscriptions until delivery_module reports Running; the bridge
+        // drains `subscribe_rx` as soon as the node is running.
         if !crate::module::with_display(|d| d.delivery_state.started) {
             return self.subscribe_tx.send(topic).map_err(|e| e.to_string());
         }
-        // The core subscribes a conversation it joins before it reports it, so a
-        // subscribe sent now is counted before the conversation is listed.
         self.subscribes.send(&topic);
         Ok(())
     }
 
     fn fetch_messages(
         &mut self,
-        _: &str,
+        delivery_address: &str,
         delivery_msg_ids: &[DeliveryMsgId],
     ) -> Result<(), String> {
-        // A store query without hashes matches every message.
-        if delivery_msg_ids.is_empty() {
-            return Ok(());
-        }
-        let fetch = Fetch {
-            query: store_query(delivery_msg_ids),
-            fetched_tx: self.fetched_tx.clone(),
-        };
-        crate::modules()
-            .delivery_module
-            .get_node_info_async("StoreNodes", move |res| {
-                match delivery_outcome(res).and_then(|nodes| store_nodes(&nodes)) {
-                    Ok(nodes) => fetch.ask(nodes),
-                    Err(e) => tracing::warn!("fetch: delivery_module named no Store node: {e}"),
-                }
-            });
-        Ok(())
-    }
-}
-
-/// How long one Store node gets to answer, as libchat's own delivery adapter
-/// gives it.
-const FETCH_TIMEOUT_MS: i64 = 10_000;
-
-/// A by-hash Store lookup of the payloads libchat is missing.
-struct Fetch {
-    query: Value,
-    fetched_tx: Sender<MessageReceivedEvent>,
-}
-
-impl Fetch {
-    /// Asks the first of `nodes`, and the next once it fails. A page with a cursor
-    /// sends the query for the next page to the same node.
-    fn ask(mut self, mut nodes: VecDeque<String>) {
-        let Some(node) = nodes.front().cloned() else {
-            tracing::warn!("fetch: no Store node answered");
-            return;
-        };
-        let query = self.query.to_string();
-        crate::modules().delivery_module.store_query_async(
-            &query,
-            &node,
-            FETCH_TIMEOUT_MS,
-            move |res| match delivery_outcome(res).and_then(|page| store_page(&page)) {
-                Ok(page) => {
-                    for message in page
-                        .messages
-                        .into_iter()
-                        .filter_map(StoredMessage::received)
-                    {
-                        // The receiver is the bridge; if it has gone away the module
-                        // is stopping, so a lost fetch is benign.
-                        let _ = self.fetched_tx.send(message);
-                    }
-                    if let Some(cursor) = page.pagination_cursor {
-                        self.query["paginationCursor"] = cursor.into();
-                        self.ask(nodes);
-                    }
-                }
-                Err(e) => {
-                    if let Some(failed) = nodes.pop_front() {
-                        tracing::warn!("fetch: Store node {failed} failed: {e}");
-                    }
-                    self.ask(nodes);
-                }
-            },
+        // delivery_module v1 does not expose a store_query method; recovered
+        // history arrives via `delivery.message_received_event` (`source: History`).
+        tracing::debug!(
+            "fetch_messages({delivery_address}, {} ids): history arrives via delivery_module message_received_event",
+            delivery_msg_ids.len()
         );
-    }
-}
-
-/// The `storeQuery` JSON that returns the messages `ids` name, with their data.
-fn store_query(ids: &[DeliveryMsgId]) -> Value {
-    let hashes: Vec<String> = ids
-        .iter()
-        .map(|id| format!("0x{}", hex::encode(id.as_bytes())))
-        .collect();
-    // logos-delivery requires the request id and the paging direction; it fills in
-    // an empty request id itself.
-    json!({
-        "requestId": "",
-        "includeData": true,
-        "paginationForward": false,
-        "messageHashes": hashes,
-    })
-}
-
-/// The multiaddrs delivery_module's `StoreNodes` node info lists, as JSON text.
-fn store_nodes(value: &Value) -> Result<VecDeque<String>, String> {
-    let text = value
-        .as_str()
-        .ok_or_else(|| format!("StoreNodes is not text: {value}"))?;
-    serde_json::from_str(text).map_err(|e| format!("StoreNodes is not a list of multiaddrs: {e}"))
-}
-
-/// One page of a `storeQuery` answer, as JSON text.
-fn store_page(value: &Value) -> Result<StorePage, String> {
-    let text = value
-        .as_str()
-        .ok_or_else(|| format!("storeQuery's answer is not text: {value}"))?;
-    serde_json::from_str(text).map_err(|e| format!("storeQuery's answer is unreadable: {e}"))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StorePage {
-    messages: Vec<StoredMessage>,
-    /// Set while more pages follow.
-    pagination_cursor: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredMessage {
-    message_hash: String,
-    message: Option<StoredPayload>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredPayload {
-    content_topic: String,
-    /// Standard base64.
-    payload: String,
-    #[serde(default)]
-    timestamp: i64,
-}
-
-impl StoredMessage {
-    /// The message as the bridge takes a received one.
-    fn received(self) -> Option<MessageReceivedEvent> {
-        let Some(message) = self.message else {
-            tracing::warn!(
-                "fetch: Store returned {} without its data",
-                self.message_hash
-            );
-            return None;
-        };
-        let payload = STANDARD
-            .decode(&message.payload)
-            .map_err(|e| tracing::warn!("fetch: unreadable payload of {}: {e}", self.message_hash))
-            .ok()?;
-        Some(MessageReceivedEvent {
-            message_hash: self.message_hash,
-            content_topic: message.content_topic,
-            payload,
-            source: "fetch".to_owned(),
-            timestamp: message.timestamp,
-        })
+        Ok(())
     }
 }
 
@@ -463,14 +646,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use serde_json::json;
 
-    fn result(success: bool, value: Value, error: Value) -> Result<Value, LogosError> {
-        Ok(json!({ "success": success, "value": value, "error": error }))
-    }
-
-    /// Whether `subscribes.wait_answered()` returns within `within`, waited for
-    /// on another thread.
     fn wait_ends(subscribes: &Subscribes, within: Duration) -> bool {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiting = subscribes.clone();
@@ -479,6 +655,20 @@ mod tests {
             let _ = done_tx.send(());
         });
         done_rx.recv_timeout(within).is_ok()
+    }
+
+    fn receipt(n: u8) -> PublishReceipt {
+        PublishReceipt::from(vec![n])
+    }
+
+    fn info(bytes: &[u8]) -> DeliveryInfo {
+        DeliveryInfo {
+            delivery_msg_id: DeliveryMsgId::from(bytes.to_vec()),
+        }
+    }
+
+    fn names(report: Option<DeliveryReport>) -> Option<(PublishReceipt, Option<DeliveryInfo>)> {
+        report.map(|r| (r.receipt, r.delivery_info))
     }
 
     #[test]
@@ -517,106 +707,78 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_result_yields_its_value() {
+    fn correlation_token_is_16_bytes_and_unique() {
+        let a = make_correlation_token(0x1122_3344_5566_7788, 1);
+        let b = make_correlation_token(0x1122_3344_5566_7788, 2);
+        assert_eq!(a.len(), 16);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn propagated_send_correlates_by_token_and_ignores_late_error() {
+        let outcomes = SendOutcomes::default();
+        let corr = make_correlation_token(1, 1);
+        outcomes.register(corr, receipt(1));
+
         assert_eq!(
-            delivery_outcome(result(true, json!("enr:-abc"), Value::Null)),
-            Ok(json!("enr:-abc"))
+            names(outcomes.delivered(&corr, "req-1", "0x0a")),
+            Some((receipt(1), Some(info(&[0x0a]))))
+        );
+        // Late message_sent_event or message_error_event after propagation is a no-op.
+        assert!(outcomes.delivered(&corr, "req-1", "0x0a").is_none());
+        assert!(outcomes
+            .failed(&corr, "req-1", "expired".into())
+            .is_none());
+    }
+
+    #[test]
+    fn failed_send_event_reports_no_delivery_id() {
+        let outcomes = SendOutcomes::default();
+        let corr = make_correlation_token(1, 2);
+        outcomes.register(corr, receipt(2));
+
+        assert_eq!(
+            names(outcomes.failed(&corr, "req-2", "no-peers".into())),
+            Some((receipt(2), None))
+        );
+        assert!(outcomes.delivered(&corr, "req-2", "0x0b").is_none());
+    }
+
+    #[test]
+    fn another_consumers_correlation_reports_nothing() {
+        let outcomes = SendOutcomes::default();
+        let mine = make_correlation_token(1, 1);
+        let other = make_correlation_token(2, 1);
+        outcomes.register(mine, receipt(1));
+
+        assert!(outcomes.delivered(&other, "req-other", "0x0b").is_none());
+        assert!(outcomes.failed(&other, "req-other", "no-peers".into()).is_none());
+    }
+
+    #[test]
+    fn empty_correlation_falls_back_to_request_id() {
+        let outcomes = SendOutcomes::default();
+        let corr = make_correlation_token(1, 3);
+        outcomes.register(corr, receipt(3));
+
+        // Event arrives before send's request_id response with empty correlation.
+        assert!(outcomes.delivered(&[], "req-3", "0x0c").is_none());
+        assert_eq!(
+            names(outcomes.record_request_id(corr, "req-3".into())),
+            Some((receipt(3), Some(info(&[0x0c]))))
         );
     }
 
-    /// The call arrived and delivery_module said no, which the generated client
-    /// alone reports as `Ok`.
     #[test]
-    fn a_refused_call_fails_with_delivery_modules_reason() {
+    fn immediate_send_failure_settles_receipt() {
+        let outcomes = SendOutcomes::default();
+        let corr = make_correlation_token(1, 4);
+        outcomes.register(corr, receipt(4));
+
         assert_eq!(
-            delivery_outcome(result(false, Value::Null, json!("Context not initialized"))),
-            Err("Context not initialized".to_owned())
+            names(outcomes.fail_send(corr, "NotStarted")),
+            Some((receipt(4), None))
         );
-    }
-
-    #[test]
-    fn a_refusal_without_a_reason_still_fails() {
-        for error in [Value::Null, json!("")] {
-            assert_eq!(
-                delivery_outcome(result(false, Value::Null, error)),
-                Err("no reason given".to_owned())
-            );
-        }
-    }
-
-    #[test]
-    fn a_call_that_never_arrived_keeps_its_error() {
-        let failed = delivery_outcome(Err(LogosError::Other("no such module".into())));
-        assert!(failed.unwrap_err().contains("no such module"));
-    }
-
-    #[test]
-    fn a_value_with_no_envelope_fails() {
-        assert!(delivery_outcome(Ok(json!(true))).is_err());
-    }
-
-    #[test]
-    fn a_fetch_asks_for_the_data_of_each_hash() {
-        let ids = [
-            DeliveryMsgId::from(vec![0x0a, 0x0b]),
-            DeliveryMsgId::from(vec![0xff]),
-        ];
-        assert_eq!(
-            store_query(&ids),
-            json!({
-                "requestId": "",
-                "includeData": true,
-                "paginationForward": false,
-                "messageHashes": ["0x0a0b", "0xff"],
-            })
-        );
-    }
-
-    #[test]
-    fn store_nodes_lists_each_multiaddr_in_order() {
-        let listed = json!(r#"["/dns4/a/tcp/30303/p2p/16A","/dns4/b/tcp/30303/p2p/16B"]"#);
-        assert_eq!(
-            store_nodes(&listed),
-            Ok(VecDeque::from([
-                "/dns4/a/tcp/30303/p2p/16A".to_owned(),
-                "/dns4/b/tcp/30303/p2p/16B".to_owned(),
-            ]))
-        );
-        assert!(store_nodes(&json!(["/dns4/a/tcp/30303/p2p/16A"])).is_err());
-    }
-
-    #[test]
-    fn a_stored_message_reads_as_a_received_one() {
-        let answer = json!({
-            "requestId": "r", "statusCode": 200, "statusDesc": "OK",
-            "messages": [
-                {"messageHash": "0x0a0b", "pubsubTopic": "/waku/2/rs/1/0", "message": {
-                    "payload": STANDARD.encode(b"hi"), "contentTopic": "/logos-chat/1/a/proto",
-                    "version": 0, "timestamp": 42, "ephemeral": false}},
-                {"messageHash": "0x0c0d"},
-            ],
-            "paginationCursor": "0x0c0d",
-        });
-        let page = store_page(&Value::String(answer.to_string())).unwrap();
-        assert_eq!(page.pagination_cursor.as_deref(), Some("0x0c0d"));
-        let received: Vec<_> = page
-            .messages
-            .into_iter()
-            .filter_map(StoredMessage::received)
-            .collect();
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0].message_hash, "0x0a0b");
-        assert_eq!(received[0].content_topic, "/logos-chat/1/a/proto");
-        assert_eq!(received[0].payload, b"hi");
-        assert_eq!(received[0].timestamp, 42);
-    }
-
-    #[test]
-    fn a_last_page_has_no_cursor() {
-        let answer =
-            json!({"requestId": "", "statusCode": 200, "statusDesc": "OK", "messages": []});
-        let page = store_page(&Value::String(answer.to_string())).unwrap();
-        assert!(page.messages.is_empty());
-        assert_eq!(page.pagination_cursor, None);
+        assert!(outcomes.delivered(&corr, "req-4", "0x0d").is_none());
     }
 }

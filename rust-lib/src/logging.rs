@@ -263,13 +263,8 @@ impl RunLog {
     /// Opens this run's file in the instance directory the host assigned, and
     /// prunes all but the newest [`KEEP_RUNS`] runs.
     fn open() -> Result<Self, String> {
-        // A host that never set a persistence base path still stamps a context,
-        // with the path left empty, so emptiness is the "host not configured"
-        // signal — the reading `actions::initialize` makes of the same field.
-        let directory = crate::context()
-            .map(|ctx| ctx.instance_persistence_path)
-            .filter(|path| !path.is_empty())
-            .ok_or("the host assigned no instance directory")?;
+        let directory = crate::logos_module::state_dir()
+            .ok_or("the host assigned no state directory")?;
         let directory = PathBuf::from(directory);
         // This runs ahead of `actions::initialize`, which is what otherwise
         // creates the directory, so on a first run it is not there yet.
